@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bonq-vision"
+version = "0.1.0"
+description = "Companion-computer vision for the BONQ UAS (Raspberry Pi 5)"
+requires-python = ">=3.11"
+# OpenCV, NumPy and Picamera2 come from apt (python3-opencv, python3-numpy, python3-picamera2);
+# the venv is created with --system-site-packages so pip never builds them.
+dependencies = ["numpy", "onnxruntime>=1.20", "pyyaml"]
+
+[project.optional-dependencies]
+ncnn = ["ncnn"]
+mavlink = ["pymavlink"]
+dev = ["pytest"]
+
+[project.scripts]
+bonq-vision = "bonq_vision.cli:main"
+
+[tool.setuptools]
+packages = ["bonq_vision"]

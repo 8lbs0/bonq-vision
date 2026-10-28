@@ -1,0 +1,6 @@
+# Laptop (Windows/Linux + NVIDIA GPU). Install torch from the CUDA index first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+ultralytics
+onnx
+onnxslim
+onnxruntime

@@ -1,0 +1,266 @@
+"""bonq-vision command line.
+
+    bonq-vision probe                          list cameras and the modes they support
+    bonq-vision snap -o test.jpg               grab one frame
+    bonq-vision capture --every 1 -o data/raw  save frames for building a dataset
+    bonq-vision record --seconds 30 -o a.mp4   record video
+    bonq-vision run --model models/yolo11n.onnx   detect + stream to http://bonq.local:8080
+    bonq-vision bench --model models/yolo11n.onnx  inference latency on the Pi CPU
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .camera import LatestFrame, open_camera
+
+
+def _add_camera_args(p: argparse.ArgumentParser):
+    p.add_argument("-s", "--source", default="0",
+                   help="camera index, /dev/videoN, 'csi' for the Pi camera, or a video/image file (default 0)")
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--height", type=int, default=720)
+    p.add_argument("--fps", type=int, default=30)
+
+
+def _add_model_args(p: argparse.ArgumentParser, required: bool):
+    p.add_argument("-m", "--model", required=required, help=".onnx file or *_ncnn_model directory")
+    p.add_argument("--conf", type=float, default=0.25)
+    p.add_argument("--iou", type=float, default=0.45)
+    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--classes", type=int, nargs="*", help="only keep these class ids")
+
+
+def _detector(args):
+    from .detector import YoloDetector
+
+    return YoloDetector(args.model, conf=args.conf, iou=args.iou, threads=args.threads, classes=args.classes)
+
+
+def _stamp() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def cmd_probe(args):
+    if not shutil.which("v4l2-ctl"):
+        sys.exit("v4l2-ctl not found: sudo apt install v4l-utils")
+    print(subprocess.run(["v4l2-ctl", "--list-devices"], capture_output=True, text=True).stdout)
+    # The Pi 5 exposes many ISP/codec nodes (/dev/video19+); only UVC capture devices matter here.
+    for dev in sorted(Path("/dev").glob("video*"), key=lambda p: int(p.name[5:])):
+        info = subprocess.run(["v4l2-ctl", "-d", str(dev), "--all"], capture_output=True, text=True).stdout
+        if "uvcvideo" not in info or "Video Capture" not in info.split("Device Caps")[-1]:
+            continue
+        name = next((ln.split(":", 1)[1].strip() for ln in info.splitlines() if "Card type" in ln), "?")
+        print(f"== {dev}  {name}")
+        print(subprocess.run(["v4l2-ctl", "-d", str(dev), "--list-formats-ext"],
+                             capture_output=True, text=True).stdout)
+    if shutil.which("rpicam-hello"):
+        out = subprocess.run(["rpicam-hello", "--list-cameras"], capture_output=True, text=True)
+        print("== CSI cameras\n" + (out.stdout or out.stderr).strip())
+
+
+def cmd_snap(args):
+    with open_camera(args.source, args.width, args.height, args.fps) as cam:
+        frame = None
+        for _ in range(args.warmup + 1):  # first frames are often dark while auto-exposure settles
+            frame = cam.read()
+        if frame is None:
+            sys.exit("camera returned no frame")
+    out = args.output or f"snap_{_stamp()}.jpg"
+    cv2.imwrite(out, frame)
+    print(f"{out}  {frame.shape[1]}x{frame.shape[0]}")
+
+
+def cmd_capture(args):
+    out = Path(args.output) / _stamp()
+    out.mkdir(parents=True, exist_ok=True)
+    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps))
+    n, seq = 0, 0
+    try:
+        while args.count == 0 or n < args.count:
+            seq, frame = reader.get(seq)
+            cv2.imwrite(str(out / f"{_stamp()}_{n:05d}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            n += 1
+            print(f"\r{n} frames -> {out}", end="", flush=True)
+            time.sleep(args.every)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reader.close()
+        print()
+
+
+def cmd_record(args):
+    cam = open_camera(args.source, args.width, args.height, args.fps)
+    out = args.output or f"rec_{_stamp()}.mp4"
+    fps = getattr(cam, "fps", 0) or args.fps
+    writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (cam.width, cam.height))
+    t_end = time.monotonic() + args.seconds if args.seconds else float("inf")
+    n = 0
+    try:
+        while time.monotonic() < t_end:
+            frame = cam.read()
+            if frame is None:
+                break
+            writer.write(frame)
+            n += 1
+    except KeyboardInterrupt:
+        pass
+    finally:
+        writer.release()
+        cam.close()
+    print(f"{out}: {n} frames at {cam.width}x{cam.height}")
+
+
+def cmd_run(args):
+    from .detector import draw
+    from .stream import FrameHub, serve
+
+    det = _detector(args) if args.model else None
+    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps))
+    hub = None
+    if not args.no_stream:
+        hub = FrameHub(quality=args.jpeg_quality)
+        serve(hub, port=args.port)
+        print(f"streaming on http://{_hostname()}.local:{args.port}/")
+    log = open(args.log, "a") if args.log else None
+    writer = None
+
+    stop = False
+
+    def _stop(*_):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    seq, n, t0, loop_fps = 0, 0, time.monotonic(), 0.0
+    while not stop:
+        try:
+            seq, frame = reader.get(seq)
+        except TimeoutError:
+            print("camera stalled", file=sys.stderr)
+            continue
+        frame = frame.copy()
+        dets = det(frame) if det else []
+        n += 1
+        now = time.monotonic()
+        if now - t0 >= 1.0:
+            loop_fps, t0, n = n / (now - t0), now, 0
+        stats = {"t": round(time.time(), 3), "frame": seq, "loop_fps": round(loop_fps, 1),
+                 "capture_fps": round(reader.capture_fps, 1),
+                 "infer_ms": round(det.last_ms, 1) if det else None,
+                 "detections": [d.as_dict() for d in dets]}
+        if log and dets:
+            log.write(json.dumps(stats) + "\n")
+        if hub or args.record:
+            draw(frame, dets)
+            cv2.putText(frame, f"{loop_fps:.1f} fps" + (f"  {det.last_ms:.0f} ms" if det else ""),
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+        if hub:
+            hub.publish(frame, stats)
+        if args.record:
+            if writer is None:
+                h, w = frame.shape[:2]
+                writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (w, h))
+            writer.write(frame)
+        if args.print:
+            print(json.dumps(stats), flush=True)
+
+    reader.close()
+    if writer:
+        writer.release()
+    if log:
+        log.close()
+
+
+def cmd_bench(args):
+    det = _detector(args)
+    if args.source == "random":
+        frames = [np.random.randint(0, 255, (args.height, args.width, 3), np.uint8)]
+    else:
+        with open_camera(args.source, args.width, args.height, args.fps) as cam:
+            frames = [cam.read() for _ in range(5)]
+            frames = [f for f in frames if f is not None]
+    for _ in range(args.warmup):
+        det(frames[0])
+    times, counts = [], []
+    for i in range(args.n):
+        dets = det(frames[i % len(frames)])
+        times.append(det.last_ms)
+        counts.append(len(dets))
+    t = np.array(times)
+    print(f"model {det.path}  input {det.imgsz}  threads {args.threads}  frame {frames[0].shape[1]}x{frames[0].shape[0]}")
+    print(f"latency ms: mean {t.mean():.1f}  p50 {np.percentile(t, 50):.1f}  p95 {np.percentile(t, 95):.1f}"
+          f"  -> {1000 / t.mean():.1f} fps   (mean {np.mean(counts):.1f} detections/frame)")
+
+
+def _hostname() -> str:
+    import socket
+
+    return socket.gethostname()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="bonq-vision", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("probe", help="list cameras and supported modes").set_defaults(fn=cmd_probe)
+
+    p = sub.add_parser("snap", help="save one frame")
+    _add_camera_args(p)
+    p.add_argument("-o", "--output")
+    p.add_argument("--warmup", type=int, default=10)
+    p.set_defaults(fn=cmd_snap)
+
+    p = sub.add_parser("capture", help="save frames at an interval (dataset collection)")
+    _add_camera_args(p)
+    p.add_argument("-o", "--output", default="data/raw")
+    p.add_argument("--every", type=float, default=1.0, help="seconds between frames")
+    p.add_argument("--count", type=int, default=0, help="stop after N frames (0 = until Ctrl-C)")
+    p.set_defaults(fn=cmd_capture)
+
+    p = sub.add_parser("record", help="record video")
+    _add_camera_args(p)
+    p.add_argument("-o", "--output")
+    p.add_argument("--seconds", type=float, default=0, help="0 = until Ctrl-C")
+    p.set_defaults(fn=cmd_record)
+
+    p = sub.add_parser("run", help="live detection with browser stream")
+    _add_camera_args(p)
+    _add_model_args(p, required=False)
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--no-stream", action="store_true")
+    p.add_argument("--jpeg-quality", type=int, default=70)
+    p.add_argument("--log", help="append detections as JSON lines to this file")
+    p.add_argument("--record", help="also write the annotated video to this .mp4")
+    p.add_argument("--print", action="store_true", help="print per-frame JSON to stdout")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("bench", help="measure inference speed")
+    _add_camera_args(p)
+    _add_model_args(p, required=True)
+    p.set_defaults(source="random")
+    p.add_argument("-n", type=int, default=50)
+    p.add_argument("--warmup", type=int, default=5)
+    p.set_defaults(fn=cmd_bench)
+
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

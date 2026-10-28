@@ -1,0 +1,14 @@
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# big / generated artifacts: models are copied to the Pi with scp, not committed
+models/*
+!models/README.md
+data/
+training/runs/
+training/datasets/
+*.pt
+*.mp4
+snap_*.jpg
