@@ -156,6 +156,12 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+    save_dir = Path(args.save_raw) if args.save_raw else None
+    if save_dir:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        print(f"saving a raw frame every {args.save_every}s to {save_dir}")
+    next_save, n_saved = 0.0, 0
+
     seq, n, t0, loop_fps = 0, 0, time.monotonic(), 0.0
     while not stop:
         try:
@@ -164,12 +170,16 @@ def cmd_run(args):
             print("camera stalled", file=sys.stderr)
             continue
         frame = frame.copy()
+        now = time.monotonic()
+        if save_dir and now >= next_save:  # raw frame, before any overlay: usable as labelling data
+            cv2.imwrite(str(save_dir / f"{_stamp()}_{seq:06d}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            next_save, n_saved = now + args.save_every, n_saved + 1
         dets = det(frame) if det else []
         n += 1
         now = time.monotonic()
         if now - t0 >= 1.0:
             loop_fps, t0, n = n / (now - t0), now, 0
-        stats = {"t": round(time.time(), 3), "frame": seq, "loop_fps": round(loop_fps, 1),
+        stats = {"t": round(time.time(), 3), "frame": seq, "loop_fps": round(loop_fps, 1), "saved": n_saved,
                  "capture_fps": round(reader.capture_fps, 1),
                  "infer_ms": round(det.last_ms, 1) if det else None,
                  "detections": [d.as_dict() for d in dets]}
@@ -292,6 +302,8 @@ def main(argv=None):
     p.add_argument("--record", help="also write the annotated video to this .mp4")
     p.add_argument("--print", action="store_true", help="print per-frame JSON to stdout")
     p.add_argument("--show-mask", action="store_true", help="overlay the red-circle colour mask in the stream")
+    p.add_argument("--save-raw", help="while running, save raw (un-annotated) frames here, e.g. for labelling")
+    p.add_argument("--save-every", type=float, default=0.5, help="seconds between --save-raw frames")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("bench", help="measure inference speed")
