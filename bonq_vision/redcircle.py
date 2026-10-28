@@ -18,6 +18,7 @@ Shape tests per red blob:
   2. edge error: how far contour points stray from that ellipse  -> rejects squares / irregular blobs
   3. fill: fraction of the ellipse that is red                   -> rejects rings and crescents
   4. axis ratio: minor / major                                   -> rejects long thin red things
+  5. isolation: little other red just outside the blob           -> rejects fragments of big red things
 
 With the target diameter and camera HFOV known, each detection also carries a slant-range estimate
 and the bearing off the optical axis, for steering toward it. If altitude is known too (rangefinder /
@@ -46,12 +47,14 @@ class RedCircleDetector:
                  max_edge_err: float = 0.10, min_axis_ratio: float = 0.4,
                  hue_tol: int = 10, s_min: int = 140, v_min: int = 50,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
-                 altitude_m: float | None = None, size_tol: float = 1.6, max_det: int = 5):
+                 altitude_m: float | None = None, size_tol: float = 1.6, max_context_red: float = 0.5,
+                 max_det: int = 5):
         self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
         self.min_fill, self.max_edge_err, self.min_axis_ratio = min_fill, max_edge_err, min_axis_ratio
         self.hue_tol, self.s_min, self.v_min = hue_tol, s_min, v_min
         self.diameter_m, self.hfov_deg = diameter_m, hfov_deg
         self.altitude_m, self.size_tol, self.max_det = altitude_m, size_tol, max_det
+        self.max_context_red = max_context_red
         self._kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.last_mask = None
@@ -66,6 +69,20 @@ class RedCircleDetector:
         hi = cv2.inRange(hsv, (180 - self.hue_tol, self.s_min, self.v_min), (179, 255, 255))
         m = cv2.morphologyEx(lo | hi, cv2.MORPH_OPEN, self._kernel_open)
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel_close)
+
+    def _isolated(self, mask, contour, cx, cy, major) -> bool:
+        """False if a thin ring just outside the blob holds as much red as the blob itself: it is a
+        fragment of something bigger split by print, glare or seams (a red box with white line art),
+        not the target. The ring is at most 10 px wide, so separate red objects nearby don't count."""
+        h, w = mask.shape
+        reach = major / 2 + min(max(6.0, 0.25 * major), 10.0)
+        x0, y0 = max(int(cx - reach), 0), max(int(cy - reach), 0)
+        x1, y1 = min(int(cx + reach) + 1, w), min(int(cy + reach) + 1, h)
+        own = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.drawContours(own, [contour - (x0, y0)], -1, 255, -1)
+        win = mask[y0:y1, x0:x1]
+        other = np.count_nonzero(win & ~own)
+        return other <= self.max_context_red * max(np.count_nonzero(own), 1)
 
     def __call__(self, frame: np.ndarray) -> list[Detection]:
         t0 = time.perf_counter()
@@ -88,6 +105,8 @@ class RedCircleDetector:
                 continue
             # major axis is the true diameter even when the circle is viewed obliquely
             if expected_px and not (expected_px / self.size_tol <= major <= expected_px * self.size_tol):
+                continue
+            if not self._isolated(mask, c, cx, cy, major):
                 continue
 
             # Edge error: normalised radius of each contour point in the ellipse's frame should be 1.

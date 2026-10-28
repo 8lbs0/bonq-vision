@@ -76,3 +76,16 @@ def test_altitude_gate_drops_wrong_size():
     img, _ = scene(target_px=60, seed=5, distractors=False)
     assert RedCircleDetector(hfov_deg=HFOV, altitude_m=35)(img) == []
     assert len(RedCircleDetector(hfov_deg=HFOV, altitude_m=9)(img)) == 1
+
+
+def test_fragments_of_a_big_red_object_are_ignored():
+    """A red box with white print breaks into many small red pieces; none may be reported."""
+    import cv2
+
+    img, _ = scene(target_px=40, seed=6, decoys=0, distractors=False)
+    img[:] = (70, 110, 80)
+    cv2.rectangle(img, (300, 200), (700, 500), (30, 30, 200), -1)
+    for k in range(0, 400, 23):  # white line art
+        cv2.line(img, (300 + k, 200), (300 + (k * 7) % 400, 500), (240, 240, 240), 3)
+        cv2.line(img, (300, 200 + k % 300), (700, 200 + (k * 3) % 300), (240, 240, 240), 2)
+    assert RedCircleDetector()(img) == []
