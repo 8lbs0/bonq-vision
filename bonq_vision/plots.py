@@ -1,6 +1,6 @@
 """Standard detection-evaluation plots (PNG), from bonq_vision.evaluate results.
 
-    bonq-vision eval -m red --data data/synth_eval --plots docs/eval
+    bonq-vision eval -m red --data data/synth_eval --plots data/eval
 
 pr_curve.png        precision vs recall at IoU 0.5 (area = AP50)
 f1_confidence.png   F1 vs score threshold (where to set a confidence cut)

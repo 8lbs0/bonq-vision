@@ -19,8 +19,6 @@ models/           exported models (on the Pi only, not committed)
 tests/
 ```
 
-**Docs:** [startup procedure](docs/STARTUP.md) · [evaluation: mAP / IoU / plots](docs/EVALUATION.md)
-
 ## Mission target: red circle
 
 The target is a ~1 m filled red circle surrounded by black decoy circles. `-m red` selects a
@@ -49,11 +47,11 @@ bonq-vision bench -m red -s data/scene.jpg
 
 # mAP / IoU / precision / recall + plots against a labelled set (synthetic or real, YOLO format)
 python -m bonq_vision.synth --dataset data/synth_eval --n 600 --seed 1
-bonq-vision eval -m red --hfov 102 --data data/synth_eval --plots docs/eval
+bonq-vision eval -m red --hfov 102 --data data/synth_eval --plots data/eval
 ```
 
 Synthetic results: precision 99.5%, mAP50 0.800, mAP50-95 0.749, mean IoU 0.95, zero false
-detections on target-free images - details and plots in [docs/EVALUATION.md](docs/EVALUATION.md).
+detections on target-free images.
 
 Colour limits (`hue_range`, `s_min`, `v_min`) are set for a saturated red tarp; check the mask
 outdoors in sun and shade with the real target before trusting them.
