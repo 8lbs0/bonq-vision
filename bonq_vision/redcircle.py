@@ -45,13 +45,13 @@ class RedCircleDetector:
 
     def __init__(self, min_diameter_px: float = 4, confirm_px: float = 14, min_fill: float = 0.85,
                  max_edge_err: float = 0.08, min_axis_ratio: float = 0.4,
-                 hue_tol: int = 10, s_min: int = 140, v_min: int = 50,
+                 hue_range: tuple[int, int] = (-10, 5), s_min: int = 140, v_min: int = 50,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
                  altitude_m: float | None = None, size_tol: float = 1.6, max_context_red: float = 0.5,
                  max_det: int = 5):
         self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
         self.min_fill, self.max_edge_err, self.min_axis_ratio = min_fill, max_edge_err, min_axis_ratio
-        self.hue_tol, self.s_min, self.v_min = hue_tol, s_min, v_min
+        self.hue_range, self.s_min, self.v_min = hue_range, s_min, v_min
         self.diameter_m, self.hfov_deg = diameter_m, hfov_deg
         self.altitude_m, self.size_tol, self.max_det = altitude_m, size_tol, max_det
         self.max_context_red = max_context_red
@@ -64,9 +64,12 @@ class RedCircleDetector:
     # source), saturated red cloth is typically >180. Re-check against the real target in haze/shade.
     def mask(self, frame: np.ndarray) -> np.ndarray:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        # OpenCV hue is 0-179 and red wraps around 0, so threshold both ends.
-        lo = cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.hue_tol, 255, 255))
-        hi = cv2.inRange(hsv, (180 - self.hue_tol, self.s_min, self.v_min), (179, 255, 255))
+        # OpenCV hue is 0-179 and red wraps around 0, so threshold both ends. The window is lopsided:
+        # brown/orange dirt sits at +6..+10 (synthetic eval: it merged into the target and broke its
+        # shape), while real red plastic under the webcam leans magenta (-5..-1).
+        neg, pos = self.hue_range
+        lo = cv2.inRange(hsv, (0, self.s_min, self.v_min), (pos, 255, 255))
+        hi = cv2.inRange(hsv, (180 + neg, self.s_min, self.v_min), (179, 255, 255))
         m = cv2.morphologyEx(lo | hi, cv2.MORPH_OPEN, self._kernel_open)
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel_close)
 
@@ -145,8 +148,11 @@ class RedCircleDetector:
                                        round(math.degrees(math.atan((cy - h / 2) / f_px)), 2)]
                 if self.diameter_m:
                     info["range_m"] = round(f_px * self.diameter_m / major, 1)
-            dets.append(Detection(cx - major / 2, cy - major / 2, cx + major / 2, cy + major / 2,
-                                  score, cls, self.names[cls], info))
+            # axis-aligned bounding box of the rotated ellipse (tight box -> honest IoU when tilted)
+            a, b, t = ax1 / 2, ax2 / 2, math.radians(angle)
+            hw = math.sqrt((a * math.cos(t)) ** 2 + (b * math.sin(t)) ** 2)
+            hh = math.sqrt((a * math.sin(t)) ** 2 + (b * math.cos(t)) ** 2)
+            dets.append(Detection(cx - hw, cy - hh, cx + hw, cy + hh, score, cls, self.names[cls], info))
 
         dets.sort(key=lambda d: (d.class_id, -d.score))
         self.last_ms = (time.perf_counter() - t0) * 1000

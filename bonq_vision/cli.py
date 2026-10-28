@@ -7,6 +7,7 @@
     bonq-vision run --model models/yolo11n.onnx   detect + stream to http://bonq.local:8080
     bonq-vision run -m red --hfov 102 --show-mask  mission target (red circle) with range/bearing
     bonq-vision bench --model models/yolo11n.onnx  inference latency on the Pi CPU
+    bonq-vision eval -m red --hfov 102 --data data/synth_eval   mAP / IoU on a labelled set
 """
 
 from __future__ import annotations
@@ -221,6 +222,34 @@ def cmd_bench(args):
           f"  -> {1000 / t.mean():.1f} fps   (mean {np.mean(counts):.1f} detections/frame)")
 
 
+def cmd_eval(args):
+    from .evaluate import evaluate, load_yolo, report
+
+    det = _detector(args)
+    samples = load_yolo(args.data)
+    if args.max_images:
+        samples = samples[: args.max_images]
+    if args.model == "red":
+        from .redcircle import CANDIDATE, CONFIRMED
+
+        rows = {"confirmed only": [CONFIRMED], "confirmed + candidates": [CONFIRMED, CANDIDATE]}
+    else:
+        rows = {"all detections": None}
+    res = evaluate(det, samples, rows)
+    print(f"dataset {args.data}  model {det.path}")
+    print()
+    print(report(res))
+    crv = res.pop("_curves")
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(res, indent=1, default=float))
+    if args.plots:
+        from .plots import plot_all
+
+        for p in plot_all(crv, res.get("by_size"), args.plots, title=Path(args.data).name):
+            print(f"plot -> {p}")
+
+
 def _hostname() -> str:
     import socket
 
@@ -272,6 +301,14 @@ def main(argv=None):
     p.add_argument("-n", type=int, default=50)
     p.add_argument("--warmup", type=int, default=5)
     p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("eval", help="mAP / IoU / precision / recall against a labelled YOLO-format set")
+    _add_model_args(p, required=True)
+    p.add_argument("--data", required=True, help="dir with images/ and labels/ (see bonq_vision.synth --dataset)")
+    p.add_argument("--max-images", type=int, default=0)
+    p.add_argument("--json", help="also write full results here")
+    p.add_argument("--plots", help="write PR / F1 / AP-vs-IoU / IoU / confusion / size plots to this dir")
+    p.set_defaults(fn=cmd_eval)
 
     args = ap.parse_args(argv)
     args.fn(args)

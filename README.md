@@ -7,7 +7,8 @@ Raspberry Pi 5 (`lb@bonq.local`), plus the laptop scripts that train the models 
 bonq_vision/      runs on the Pi
   camera.py       USB (V4L2), Pi CSI camera (Picamera2) and video-file sources, one interface
   redcircle.py    mission target detector: red circle among black decoys (classical CV, no NN)
-  synth.py        synthetic top-down target scenes for testing without a field
+  synth.py        synthetic top-down target scenes + labelled datasets for testing without a field
+  evaluate.py     mAP / IoU / precision / recall (COCO-style); plots.py draws the standard plots
   detector.py     YOLO inference via NCNN or ONNX Runtime - no PyTorch on the Pi (1 GB RAM)
   stream.py       MJPEG server: watch the Pi's camera + boxes in a browser
   cli.py          the `bonq-vision` command
@@ -17,6 +18,8 @@ training/         runs on the laptop GPU: train.py, export.py
 models/           exported models (on the Pi only, not committed)
 tests/
 ```
+
+**Docs:** [startup procedure](docs/STARTUP.md) · [evaluation: mAP / IoU / plots](docs/EVALUATION.md)
 
 ## Mission target: red circle
 
@@ -43,9 +46,16 @@ bonq-vision run -m red --show-mask                 # webcam; mask thumbnail top-
 bonq-vision run -s csi -m red --hfov 102           # Camera Module 3 Wide
 python -m bonq_vision.synth -o data/scene.jpg --altitude 40   # synthetic scene to test against
 bonq-vision bench -m red -s data/scene.jpg
+
+# mAP / IoU / precision / recall + plots against a labelled set (synthetic or real, YOLO format)
+python -m bonq_vision.synth --dataset data/synth_eval --n 600 --seed 1
+bonq-vision eval -m red --hfov 102 --data data/synth_eval --plots docs/eval
 ```
 
-Colour limits (`hue_tol`, `s_min`, `v_min`) are set for a saturated red tarp; check the mask
+Synthetic results: precision 99.5%, mAP50 0.800, mAP50-95 0.749, mean IoU 0.95, zero false
+detections on target-free images - details and plots in [docs/EVALUATION.md](docs/EVALUATION.md).
+
+Colour limits (`hue_range`, `s_min`, `v_min`) are set for a saturated red tarp; check the mask
 outdoors in sun and shade with the real target before trusting them.
 
 ## YOLO pipeline (optional)
