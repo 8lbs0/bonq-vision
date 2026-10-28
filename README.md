@@ -91,6 +91,9 @@ Set up an SSH key (`ssh-keygen`, then append `~/.ssh/id_ed25519.pub` to the Pi's
 
 ## Notes
 
+- Flight-controller UART is **`/dev/ttyAMA0`** (GPIO14 TX / GPIO15 RX, pins 8/10). On the Pi 5
+  `/dev/serial0` points at the 3-pin debug header (`ttyAMA10`), not the GPIO pins.
+
 - Pi 5 CPU, 4 threads. NCNN is faster than ONNX Runtime here; `bench` both after any model change.
 - Mission requirement from the trade study: process at 1280x720 for detection range. Default
   model input is 640, which shrinks a 720p frame 2x - for small targets at altitude, train and

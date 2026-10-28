@@ -11,6 +11,7 @@ downloaded on first use into training/datasets/.
 import argparse
 from pathlib import Path
 
+import ultralytics.data.utils
 from ultralytics import YOLO, settings
 
 from export import RUNS, export
@@ -30,7 +31,10 @@ def main():
     ap.add_argument("--no-export", action="store_true")
     a = ap.parse_args()
 
-    settings.update({"datasets_dir": str(HERE / "datasets")})
+    # Ultralytics resolves DATASETS_DIR at import time, so updating settings alone only helps the next run.
+    datasets = HERE / "datasets"
+    settings.update({"datasets_dir": str(datasets)})
+    ultralytics.data.utils.DATASETS_DIR = datasets
     model = YOLO(a.model)
     model.train(data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, workers=a.workers,
                 project=str(RUNS), name=a.name, exist_ok=True, device=0, plots=True)
