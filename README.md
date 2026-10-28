@@ -6,6 +6,8 @@ Raspberry Pi 5 (`lb@bonq.local`), plus the laptop scripts that train the models 
 ```
 bonq_vision/      runs on the Pi
   camera.py       USB (V4L2), Pi CSI camera (Picamera2) and video-file sources, one interface
+  redcircle.py    mission target detector: red circle among black decoys (classical CV, no NN)
+  synth.py        synthetic top-down target scenes for testing without a field
   detector.py     YOLO inference via NCNN or ONNX Runtime - no PyTorch on the Pi (1 GB RAM)
   stream.py       MJPEG server: watch the Pi's camera + boxes in a browser
   cli.py          the `bonq-vision` command
@@ -16,7 +18,39 @@ models/           exported models (on the Pi only, not committed)
 tests/
 ```
 
-## Pipeline
+## Mission target: red circle
+
+The target is a ~1 m filled red circle surrounded by black decoy circles. `-m red` selects a
+classical colour + shape detector (`bonq_vision/redcircle.py`); no training needed.
+
+- Black decoys are rejected by colour, at any range.
+- Coarse to fine: a red blob < 14 px across is a **`red_candidate`** ("red over there, go look");
+  once it is >= 14 px it either passes the shape tests and becomes **`red_circle`**, or it is
+  dropped (red square, ring, vehicle...).
+- With `--hfov` (and `--target-diameter`, default 1 m) each detection carries `range_m` and
+  `bearing_deg` [x, y] off the optical axis, for steering.
+- Optional altitude gate (`RedCircleDetector(altitude_m=...)`, fed from rangefinder/FC later):
+  drops red things the wrong size for a 1 m circle at that height.
+
+Target size with the Camera Module 3 Wide (102 deg HFOV) at 1280 px wide:
+
+| altitude | 10 m | 20 m | 37 m | 50 m | 80 m |
+|---|---|---|---|---|---|
+| circle, px | 52 | 26 | 14 (confirm) | 10 | 6.5 (candidate) |
+
+```bash
+bonq-vision run -m red --show-mask                 # webcam; mask thumbnail top-right for tuning
+bonq-vision run -s csi -m red --hfov 102           # Camera Module 3 Wide
+python -m bonq_vision.synth -o data/scene.jpg --altitude 40   # synthetic scene to test against
+bonq-vision bench -m red -s data/scene.jpg
+```
+
+Colour limits (`hue_tol`, `s_min`, `v_min`) are set for a saturated red tarp; check the mask
+outdoors in sun and shade with the real target before trusting them.
+
+## YOLO pipeline (optional)
+
+Not needed for the red circle; kept in case a learned detector is wanted later.
 
 ```
 laptop (RTX 4070)                               Pi 5
@@ -32,7 +66,6 @@ bonq-vision probe                                  # is the USB camera seen? wha
 bonq-vision snap -o test.jpg                       # one frame
 bonq-vision run                                    # camera only, stream at http://bonq.local:8080
 bonq-vision run -m models/yolo11n_ncnn_model       # + COCO detector (desk test: people, cups, phones)
-bonq-vision run -m models/visdrone-yolo11n_ncnn_model --log data/det.jsonl
 bonq-vision bench -m models/yolo11n_ncnn_model     # inference speed, random frames
 bonq-vision bench -m models/yolo11n.onnx --source 0  # ...or real camera frames
 bonq-vision capture --every 0.5 -o data/raw        # collect images to label for our own target
@@ -67,9 +100,8 @@ python -m venv $HOME\venvs\bonq-train
 ~\venvs\bonq-train\Scripts\pip install -r training\requirements.txt
 
 ~\venvs\bonq-train\Scripts\python training\train.py --data coco8.yaml --epochs 3 --name smoke   # 1-min check
-~\venvs\bonq-train\Scripts\python training\train.py                                             # VisDrone
 ~\venvs\bonq-train\Scripts\python training\export.py yolo11n.pt                                 # stock COCO
-scp -r training\runs\visdrone-yolo11n\export\* lb@bonq.local:~/bonq-vision/models/
+scp -r traininguns<name>export* lb@bonq.local:~/bonq-vision/models/
 ```
 
 For our own target: collect frames with `bonq-vision capture`, label them (Roboflow, CVAT or

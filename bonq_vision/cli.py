@@ -5,6 +5,7 @@
     bonq-vision capture --every 1 -o data/raw  save frames for building a dataset
     bonq-vision record --seconds 30 -o a.mp4   record video
     bonq-vision run --model models/yolo11n.onnx   detect + stream to http://bonq.local:8080
+    bonq-vision run -m red --hfov 102 --show-mask  mission target (red circle) with range/bearing
     bonq-vision bench --model models/yolo11n.onnx  inference latency on the Pi CPU
 """
 
@@ -35,14 +36,22 @@ def _add_camera_args(p: argparse.ArgumentParser):
 
 
 def _add_model_args(p: argparse.ArgumentParser, required: bool):
-    p.add_argument("-m", "--model", required=required, help=".onnx file or *_ncnn_model directory")
+    p.add_argument("-m", "--model", required=required,
+                   help=".onnx file, *_ncnn_model directory, or 'red' for the classical red-circle target detector")
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.45)
     p.add_argument("--threads", type=int, default=3, help="3 leaves a core for capture + JPEG encode")
     p.add_argument("--classes", type=int, nargs="*", help="only keep these class ids")
+    p.add_argument("--target-diameter", type=float, default=1.0, help="red circle diameter in m (for range)")
+    p.add_argument("--hfov", type=float,
+                   help="camera horizontal FOV in degrees, enables range/bearing (Camera Module 3 Wide: 102)")
 
 
 def _detector(args):
+    if args.model == "red":
+        from .redcircle import RedCircleDetector
+
+        return RedCircleDetector(diameter_m=args.target_diameter, hfov_deg=args.hfov)
     from .detector import YoloDetector
 
     return YoloDetector(args.model, conf=args.conf, iou=args.iou, threads=args.threads, classes=args.classes)
@@ -166,6 +175,11 @@ def cmd_run(args):
         if log and dets:
             log.write(json.dumps(stats) + "\n")
         if hub or args.record:
+            if args.show_mask and getattr(det, "last_mask", None) is not None:
+                # quarter-size threshold mask in the top-right corner, for tuning colour limits live
+                h, w = frame.shape[:2]
+                thumb = cv2.resize(det.last_mask, (w // 4, h // 4), interpolation=cv2.INTER_NEAREST)
+                frame[:h // 4, w - w // 4:] = cv2.cvtColor(thumb, cv2.COLOR_GRAY2BGR)
             draw(frame, dets)
             cv2.putText(frame, f"{loop_fps:.1f} fps" + (f"  {det.last_ms:.0f} ms" if det else ""),
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
@@ -248,6 +262,7 @@ def main(argv=None):
     p.add_argument("--log", help="append detections as JSON lines to this file")
     p.add_argument("--record", help="also write the annotated video to this .mp4")
     p.add_argument("--print", action="store_true", help="print per-frame JSON to stdout")
+    p.add_argument("--show-mask", action="store_true", help="overlay the red-circle colour mask in the stream")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("bench", help="measure inference speed")

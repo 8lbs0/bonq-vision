@@ -1,10 +1,9 @@
 """Train a YOLO11 detector on the laptop GPU, then export it for the Pi.
 
-    python training/train.py                                   # VisDrone, yolo11n, 30 epochs
     python training/train.py --data coco8.yaml --epochs 3 --name smoke   # 1-minute pipeline check
     python training/train.py --data path/to/our_target.yaml --name target-v1
 
-`--data` takes any Ultralytics dataset yaml. Built-ins (VisDrone.yaml, coco8.yaml, ...) are
+`--data` takes any Ultralytics dataset yaml. Built-ins (coco8.yaml, VisDrone.yaml, ...) are
 downloaded on first use into training/datasets/.
 """
 
@@ -21,13 +20,13 @@ HERE = Path(__file__).resolve().parent
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="VisDrone.yaml")
+    ap.add_argument("--data", required=True, help="dataset yaml, e.g. coco8.yaml or our own")
     ap.add_argument("--model", default="yolo11n.pt", help="starting weights (COCO-pretrained)")
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--batch", type=int, default=16, help="16 fits an 8 GB laptop GPU at 640 for yolo11n")
     ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--name", default="visdrone-yolo11n")
+    ap.add_argument("--name", required=True)
     ap.add_argument("--no-export", action="store_true")
     a = ap.parse_args()
 

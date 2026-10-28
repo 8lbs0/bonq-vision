@@ -1,0 +1,128 @@
+"""Classical detector for the mission target: a large filled red circle among black decoy circles.
+
+No neural net: colour rejects the black decoys outright, and shape tests reject red things that
+are not a filled circle (vehicles, roofs, rings, squares). Runs in a few ms on the Pi at full
+capture resolution, so small far-away targets are not lost to a 640 px resize.
+
+Coarse to fine, because shape is unknowable when the target is only a few pixels wide:
+
+  red_candidate  (class 1)  any compact red blob below `confirm_px` across -> "red over there, go look"
+  red_circle     (class 0)  blob >= `confirm_px` that passes the shape tests -> the target
+
+Blobs >= `confirm_px` that fail the shape tests are dropped: we are close enough to know it's not it.
+Measured on synthetic scenes (tests/test_redcircle.py), a real circle's edge error stays <= 0.065 from
+12 px up while red squares sit >= 0.12, so confirm_px = 14 leaves a margin on both sides.
+
+Shape tests per red blob:
+  1. fit an ellipse (a circle seen off-nadir is an ellipse)
+  2. edge error: how far contour points stray from that ellipse  -> rejects squares / irregular blobs
+  3. fill: fraction of the ellipse that is red                   -> rejects rings and crescents
+  4. axis ratio: minor / major                                   -> rejects long thin red things
+
+With the target diameter and camera HFOV known, each detection also carries a slant-range estimate
+and the bearing off the optical axis, for steering toward it. If altitude is known too (rangefinder /
+FC, set `detector.altitude_m`), blobs whose size doesn't match the target at that height are dropped.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+
+import cv2
+import numpy as np
+
+from .detector import Detection
+
+CONFIRMED, CANDIDATE = 0, 1
+
+
+class RedCircleDetector:
+    names = {CONFIRMED: "red_circle", CANDIDATE: "red_candidate"}
+    imgsz = None
+    path = "red-circle (classical)"
+
+    def __init__(self, min_diameter_px: float = 4, confirm_px: float = 14, min_fill: float = 0.85,
+                 max_edge_err: float = 0.10, min_axis_ratio: float = 0.4,
+                 hue_tol: int = 10, s_min: int = 90, v_min: int = 50,
+                 diameter_m: float | None = 1.0, hfov_deg: float | None = None,
+                 altitude_m: float | None = None, size_tol: float = 1.6, max_det: int = 5):
+        self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
+        self.min_fill, self.max_edge_err, self.min_axis_ratio = min_fill, max_edge_err, min_axis_ratio
+        self.hue_tol, self.s_min, self.v_min = hue_tol, s_min, v_min
+        self.diameter_m, self.hfov_deg = diameter_m, hfov_deg
+        self.altitude_m, self.size_tol, self.max_det = altitude_m, size_tol, max_det
+        self._kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self._kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.last_mask = None
+        self.last_ms = 0.0
+
+    def mask(self, frame: np.ndarray) -> np.ndarray:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        # OpenCV hue is 0-179 and red wraps around 0, so threshold both ends.
+        lo = cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.hue_tol, 255, 255))
+        hi = cv2.inRange(hsv, (180 - self.hue_tol, self.s_min, self.v_min), (179, 255, 255))
+        m = cv2.morphologyEx(lo | hi, cv2.MORPH_OPEN, self._kernel_open)
+        return cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel_close)
+
+    def __call__(self, frame: np.ndarray) -> list[Detection]:
+        t0 = time.perf_counter()
+        mask = self.mask(frame)
+        self.last_mask = mask
+        h, w = frame.shape[:2]
+        f_px = (w / 2) / math.tan(math.radians(self.hfov_deg) / 2) if self.hfov_deg else None
+        expected_px = (f_px * self.diameter_m / self.altitude_m
+                       if f_px and self.diameter_m and self.altitude_m else None)
+        min_area = math.pi * (self.min_diameter_px / 2) ** 2 * 0.7
+
+        dets = []
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        for c in contours:
+            if len(c) < 5 or cv2.contourArea(c) < min_area:
+                continue
+            (cx, cy), (ax1, ax2), angle = cv2.fitEllipse(c)
+            major, minor = max(ax1, ax2), min(ax1, ax2)
+            if minor / major < self.min_axis_ratio:
+                continue
+            # major axis is the true diameter even when the circle is viewed obliquely
+            if expected_px and not (expected_px / self.size_tol <= major <= expected_px * self.size_tol):
+                continue
+
+            # Edge error: normalised radius of each contour point in the ellipse's frame should be 1.
+            pts = c.reshape(-1, 2).astype(np.float32) - (cx, cy)
+            t = math.radians(angle)
+            u = pts[:, 0] * math.cos(t) + pts[:, 1] * math.sin(t)
+            v = -pts[:, 0] * math.sin(t) + pts[:, 1] * math.cos(t)
+            r = np.sqrt((u / (ax1 / 2)) ** 2 + (v / (ax2 / 2)) ** 2)
+            edge_err = float(np.percentile(np.abs(r - 1), 90))
+
+            # Fill: red fraction inside the fitted ellipse, measured in a local ROI.
+            x0, y0 = max(int(cx - major / 2) - 2, 0), max(int(cy - major / 2) - 2, 0)
+            x1, y1 = min(int(cx + major / 2) + 3, w), min(int(cy + major / 2) + 3, h)
+            ell = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            cv2.ellipse(ell, ((cx - x0, cy - y0), (ax1, ax2), angle), 255, -1)
+            inside = ell > 0
+            fill = float((mask[y0:y1, x0:x1][inside] > 0).mean()) if inside.any() else 0.0
+
+            shape_ok = edge_err <= self.max_edge_err and fill >= self.min_fill
+            if major >= self.confirm_px:
+                if not shape_ok:
+                    continue  # big enough to judge, and it's not a filled circle
+                cls, score = CONFIRMED, fill * (1 - edge_err) * (minor / major) ** 0.25
+            else:
+                # too small to judge shape: report it, ranked below anything confirmed
+                cls, score = CANDIDATE, 0.5 * fill
+
+            info = {"diameter_px": round(major, 1), "axis_ratio": round(minor / major, 2),
+                    "fill": round(fill, 2), "edge_err": round(edge_err, 3)}
+            if f_px:
+                info["bearing_deg"] = [round(math.degrees(math.atan((cx - w / 2) / f_px)), 2),
+                                       round(math.degrees(math.atan((cy - h / 2) / f_px)), 2)]
+                if self.diameter_m:
+                    info["range_m"] = round(f_px * self.diameter_m / major, 1)
+            dets.append(Detection(cx - major / 2, cy - major / 2, cx + major / 2, cy + major / 2,
+                                  score, cls, self.names[cls], info))
+
+        dets.sort(key=lambda d: (d.class_id, -d.score))
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        return dets[: self.max_det]

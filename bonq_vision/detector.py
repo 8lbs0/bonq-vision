@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ast
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -28,6 +28,7 @@ class Detection:
     score: float
     class_id: int
     label: str
+    info: dict = field(default_factory=dict)  # detector-specific extras, e.g. range_m for the red circle
 
     @property
     def center(self) -> tuple[float, float]:
@@ -35,7 +36,7 @@ class Detection:
 
     def as_dict(self) -> dict:
         return {"box": [round(v, 1) for v in (self.x1, self.y1, self.x2, self.y2)],
-                "score": round(self.score, 3), "class_id": self.class_id, "label": self.label}
+                "score": round(self.score, 3), "class_id": self.class_id, "label": self.label, **self.info}
 
 
 def letterbox(img: np.ndarray, size: tuple[int, int]) -> tuple[np.ndarray, float, tuple[int, int]]:

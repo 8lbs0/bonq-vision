@@ -8,7 +8,8 @@ Wants=network-online.target
 [Service]
 User=@USER@
 WorkingDirectory=@REPO@
-ExecStart=@REPO@/.venv/bin/bonq-vision run --source 0 --model @REPO@/models/yolo11n_ncnn_model --log @REPO@/data/detections.jsonl
+# Mission target (red circle). With the CSI Camera Module 3 Wide use: --source csi --hfov 102
+ExecStart=@REPO@/.venv/bin/bonq-vision run --source 0 --model red --show-mask --log @REPO@/data/detections.jsonl
 Restart=on-failure
 RestartSec=3
 

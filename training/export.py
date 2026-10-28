@@ -1,7 +1,7 @@
 """Export YOLO weights to the formats the Pi runs (ONNX + NCNN).
 
     python training/export.py yolo11n.pt                       # stock COCO model
-    python training/export.py training/runs/visdrone-yolo11n/weights/best.pt --name visdrone-yolo11n
+    python training/export.py training/runs/target-v1/weights/best.pt --name target-v1
 
 Output lands in training/runs/<name>/export/, ready to scp into ~/bonq-vision/models/ on the Pi.
 """
