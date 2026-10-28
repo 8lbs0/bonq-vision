@@ -58,13 +58,13 @@ class RedCircleDetector:
                  hue_range: tuple[int, int] = (-10, 5), s_min: int = 60, v_min: int = 50, a_min: int = 155,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
                  altitude_m: float | None = None, size_tol: float = 1.6, max_context_red: float = 0.5,
-                 max_det: int = 5, refits: int = 2):
+                 max_det: int = 5, refits: int = 2, split_margin: float = 12):
         self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
         self.min_fill, self.max_edge_err, self.min_axis_ratio = min_fill, max_edge_err, min_axis_ratio
         self.hue_range, self.s_min, self.v_min, self.a_min = hue_range, s_min, v_min, a_min
         self.diameter_m, self.hfov_deg = diameter_m, hfov_deg
         self.altitude_m, self.size_tol, self.max_det = altitude_m, size_tol, max_det
-        self.max_context_red, self.refits = max_context_red, refits
+        self.max_context_red, self.refits, self.split_margin = max_context_red, refits, split_margin
         self._kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.last_mask = None
@@ -82,9 +82,35 @@ class RedCircleDetector:
         neg, pos = self.hue_range
         lo = cv2.inRange(hsv, (0, self.s_min, self.v_min), (pos, 255, 255))
         hi = cv2.inRange(hsv, (180 + neg, self.s_min, self.v_min), (179, 255, 255))
-        red_a = cv2.inRange(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[..., 1], self.a_min, 255)
-        m = cv2.morphologyEx((lo | hi) & red_a, cv2.MORPH_OPEN, self._kernel_open)
+        a = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[..., 1]
+        m = (lo | hi) & cv2.inRange(a, self.a_min, 255)
+        if self.split_margin:
+            m = self._split_by_redness(m, a)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, self._kernel_open)
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel_close)
+
+    def _split_by_redness(self, m: np.ndarray, a: np.ndarray) -> np.ndarray:
+        """Warm light can push skin over a_min, so the hand holding the target joins its blob. Skin
+        (a* ~157-165 in both recorded sessions) is still clearly less red than the target (median
+        173-187), so if a blob's a* values form two groups whose means differ by >= split_margin
+        (Otsu), keep only the redder group."""
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
+        for k in range(1, n):
+            if stats[k, cv2.CC_STAT_AREA] < 60:
+                continue
+            x, y, w, h = stats[k, :4]
+            sel = labels[y:y + h, x:x + w] == k
+            vals = a[y:y + h, x:x + w][sel]
+            t, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            hi_vals, lo_vals = vals[vals > t], vals[vals <= t]
+            if (len(hi_vals) >= 0.25 * len(vals) and len(lo_vals)
+                    and hi_vals.mean() - lo_vals.mean() >= self.split_margin):
+                # Keep the redder group plus a 2 px margin: every target's own soft rim reads less red
+                # (blends with the background), and trimming it would shrink small targets.
+                core = (sel & (a[y:y + h, x:x + w] > t)).astype(np.uint8)
+                keep = cv2.dilate(core, self._kernel_close) > 0
+                m[y:y + h, x:x + w][sel & ~keep] = 0
+        return m
 
     def _isolated(self, mask, contour, cx, cy, major) -> bool:
         """False if a thin ring just outside the blob holds as much red as the blob itself: it is a
