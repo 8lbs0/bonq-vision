@@ -44,7 +44,7 @@ class RedCircleDetector:
 
     def __init__(self, min_diameter_px: float = 4, confirm_px: float = 14, min_fill: float = 0.85,
                  max_edge_err: float = 0.10, min_axis_ratio: float = 0.4,
-                 hue_tol: int = 10, s_min: int = 90, v_min: int = 50,
+                 hue_tol: int = 10, s_min: int = 140, v_min: int = 50,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
                  altitude_m: float | None = None, size_tol: float = 1.6, max_det: int = 5):
         self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
@@ -57,6 +57,8 @@ class RedCircleDetector:
         self.last_mask = None
         self.last_ms = 0.0
 
+    # s_min=140: indoor webcam frames put skin at S ~100 median / ~160 p99 (the main false-candidate
+    # source), saturated red cloth is typically >180. Re-check against the real target in haze/shade.
     def mask(self, frame: np.ndarray) -> np.ndarray:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         # OpenCV hue is 0-179 and red wraps around 0, so threshold both ends.
