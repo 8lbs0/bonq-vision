@@ -101,7 +101,7 @@ python -m venv $HOME\venvs\bonq-train
 
 ~\venvs\bonq-train\Scripts\python training\train.py --data coco8.yaml --epochs 3 --name smoke   # 1-min check
 ~\venvs\bonq-train\Scripts\python training\export.py yolo11n.pt                                 # stock COCO
-scp -r traininguns<name>export* lb@bonq.local:~/bonq-vision/models/
+scp -r training\runs\<name>\export\* lb@bonq.local:~/bonq-vision/models/
 ```
 
 For our own target: collect frames with `bonq-vision capture`, label them (Roboflow, CVAT or
