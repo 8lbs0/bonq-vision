@@ -10,8 +10,8 @@ Coarse to fine, because shape is unknowable when the target is only a few pixels
   red_circle     (class 0)  blob >= `confirm_px` that passes the shape tests -> the target
 
 Blobs >= `confirm_px` that fail the shape tests are dropped: we are close enough to know it's not it.
-Measured on synthetic scenes (tests/test_redcircle.py), a real circle's edge error stays <= 0.065 from
-12 px up while red squares sit >= 0.12, so confirm_px = 14 leaves a margin on both sides.
+Edge error (hull-fit, 70th pct) measured on synthetic scenes from 16 px up: circles <= 0.057, red
+squares/bars >= 0.113; a real lid with fingers over ~25% of its rim: 0.038. Limit 0.08.
 
 Shape tests per red blob:
   1. fit an ellipse (a circle seen off-nadir is an ellipse)
@@ -44,7 +44,7 @@ class RedCircleDetector:
     path = "red-circle (classical)"
 
     def __init__(self, min_diameter_px: float = 4, confirm_px: float = 14, min_fill: float = 0.85,
-                 max_edge_err: float = 0.10, min_axis_ratio: float = 0.4,
+                 max_edge_err: float = 0.08, min_axis_ratio: float = 0.4,
                  hue_tol: int = 10, s_min: int = 140, v_min: int = 50,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
                  altitude_m: float | None = None, size_tol: float = 1.6, max_context_red: float = 0.5,
@@ -99,7 +99,10 @@ class RedCircleDetector:
         for c in contours:
             if len(c) < 5 or cv2.contourArea(c) < min_area:
                 continue
-            (cx, cy), (ax1, ax2), angle = cv2.fitEllipse(c)
+            # Fit to the convex hull: notches (fingers, glare, a strap across the target) pull a
+            # direct fit inward, while the hull keeps the true rim.
+            hull = cv2.convexHull(c)
+            (cx, cy), (ax1, ax2), angle = cv2.fitEllipse(hull if len(hull) >= 5 else c)
             major, minor = max(ax1, ax2), min(ax1, ax2)
             if minor / major < self.min_axis_ratio:
                 continue
@@ -110,12 +113,13 @@ class RedCircleDetector:
                 continue
 
             # Edge error: normalised radius of each contour point in the ellipse's frame should be 1.
+            # 70th percentile, so up to ~30% of the rim can be occluded without failing.
             pts = c.reshape(-1, 2).astype(np.float32) - (cx, cy)
             t = math.radians(angle)
             u = pts[:, 0] * math.cos(t) + pts[:, 1] * math.sin(t)
             v = -pts[:, 0] * math.sin(t) + pts[:, 1] * math.cos(t)
             r = np.sqrt((u / (ax1 / 2)) ** 2 + (v / (ax2 / 2)) ** 2)
-            edge_err = float(np.percentile(np.abs(r - 1), 90))
+            edge_err = float(np.percentile(np.abs(r - 1), 70))
 
             # Fill: red fraction inside the fitted ellipse, measured in a local ROI.
             x0, y0 = max(int(cx - major / 2) - 2, 0), max(int(cy - major / 2) - 2, 0)

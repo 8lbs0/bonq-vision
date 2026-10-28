@@ -89,3 +89,16 @@ def test_fragments_of_a_big_red_object_are_ignored():
         cv2.line(img, (300 + k, 200), (300 + (k * 7) % 400, 500), (240, 240, 240), 3)
         cv2.line(img, (300, 200 + k % 300), (700, 200 + (k * 3) % 300), (240, 240, 240), 2)
     assert RedCircleDetector()(img) == []
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_partly_occluded_target_still_confirmed(seed):
+    """Fingers / a strap / glare cutting into ~20-25% of the rim must not lose the target."""
+    import cv2
+
+    img, (tx, ty) = scene(target_px=90, seed=seed)
+    r = 45
+    for k in range(3):  # three finger-like bars over the top-right of the rim
+        x = int(tx + r * 0.1 + k * 14)
+        cv2.rectangle(img, (x, int(ty - r - 10)), (x + 9, int(ty - r * 0.55)), (150, 170, 200), -1)
+    _assert_single_hit(RedCircleDetector()(img), tx, ty, 90)
