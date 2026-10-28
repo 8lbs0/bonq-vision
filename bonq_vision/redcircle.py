@@ -38,6 +38,16 @@ from .detector import Detection
 CONFIRMED, CANDIDATE = 0, 1
 
 
+def _ellipse_residual(pts: np.ndarray, ell) -> np.ndarray:
+    """|normalised radius - 1| of each point w.r.t. a cv2.fitEllipse result (0 = exactly on the rim)."""
+    (cx, cy), (ax1, ax2), angle = ell
+    p = pts - (cx, cy)
+    t = math.radians(angle)
+    u = p[:, 0] * math.cos(t) + p[:, 1] * math.sin(t)
+    v = -p[:, 0] * math.sin(t) + p[:, 1] * math.cos(t)
+    return np.abs(np.sqrt((u / max(ax1 / 2, 1e-6)) ** 2 + (v / max(ax2 / 2, 1e-6)) ** 2) - 1)
+
+
 class RedCircleDetector:
     names = {CONFIRMED: "red_circle", CANDIDATE: "red_candidate"}
     imgsz = None
@@ -45,32 +55,35 @@ class RedCircleDetector:
 
     def __init__(self, min_diameter_px: float = 4, confirm_px: float = 14, min_fill: float = 0.85,
                  max_edge_err: float = 0.08, min_axis_ratio: float = 0.4,
-                 hue_range: tuple[int, int] = (-10, 5), s_min: int = 140, v_min: int = 50,
+                 hue_range: tuple[int, int] = (-10, 5), s_min: int = 60, v_min: int = 50, a_min: int = 155,
                  diameter_m: float | None = 1.0, hfov_deg: float | None = None,
                  altitude_m: float | None = None, size_tol: float = 1.6, max_context_red: float = 0.5,
-                 max_det: int = 5):
+                 max_det: int = 5, refits: int = 2):
         self.min_diameter_px, self.confirm_px = min_diameter_px, confirm_px
         self.min_fill, self.max_edge_err, self.min_axis_ratio = min_fill, max_edge_err, min_axis_ratio
-        self.hue_range, self.s_min, self.v_min = hue_range, s_min, v_min
+        self.hue_range, self.s_min, self.v_min, self.a_min = hue_range, s_min, v_min, a_min
         self.diameter_m, self.hfov_deg = diameter_m, hfov_deg
         self.altitude_m, self.size_tol, self.max_det = altitude_m, size_tol, max_det
-        self.max_context_red = max_context_red
+        self.max_context_red, self.refits = max_context_red, refits
         self._kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.last_mask = None
         self.last_ms = 0.0
 
-    # s_min=140: indoor webcam frames put skin at S ~100 median / ~160 p99 (the main false-candidate
-    # source), saturated red cloth is typically >180. Re-check against the real target in haze/shade.
+    # Colour test = Lab a* (red-green axis) AND a hue window. Measured on 475 labelled webcam frames:
+    # a* >= 155 keeps 99% of target pixels and 0.003% of everything else (skin, couch, clothing);
+    # the old HSV rule S >= 140 kept only 50% of the target, so the blob came out ragged and failed
+    # the shape tests. S >= 60 stays only as a guard against grey pixels.
     def mask(self, frame: np.ndarray) -> np.ndarray:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         # OpenCV hue is 0-179 and red wraps around 0, so threshold both ends. The window is lopsided:
         # brown/orange dirt sits at +6..+10 (synthetic eval: it merged into the target and broke its
-        # shape), while real red plastic under the webcam leans magenta (-5..-1).
+        # shape), while real red plastic under the webcam leans magenta (-9..-1).
         neg, pos = self.hue_range
         lo = cv2.inRange(hsv, (0, self.s_min, self.v_min), (pos, 255, 255))
         hi = cv2.inRange(hsv, (180 + neg, self.s_min, self.v_min), (179, 255, 255))
-        m = cv2.morphologyEx(lo | hi, cv2.MORPH_OPEN, self._kernel_open)
+        red_a = cv2.inRange(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[..., 1], self.a_min, 255)
+        m = cv2.morphologyEx((lo | hi) & red_a, cv2.MORPH_OPEN, self._kernel_open)
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel_close)
 
     def _isolated(self, mask, contour, cx, cy, major) -> bool:
@@ -105,7 +118,16 @@ class RedCircleDetector:
             # Fit to the convex hull: notches (fingers, glare, a strap across the target) pull a
             # direct fit inward, while the hull keeps the true rim.
             hull = cv2.convexHull(c)
-            (cx, cy), (ax1, ax2), angle = cv2.fitEllipse(hull if len(hull) >= 5 else c)
+            pts_all = c.reshape(-1, 2).astype(np.float32)
+            ell = cv2.fitEllipse(hull if len(hull) >= 5 else c)
+            # Robust refit: drop the worst-fitting 30% of rim points (finger bumps, notches, a lid's
+            # side wall) and fit again, twice. Squares stay squares: their corners are 30%+ of the rim.
+            for _ in range(self.refits):
+                res = _ellipse_residual(pts_all, ell)
+                keep = pts_all[res <= np.percentile(res, 70)]
+                if len(keep) >= 5:
+                    ell = cv2.fitEllipse(keep)
+            (cx, cy), (ax1, ax2), angle = ell
             major, minor = max(ax1, ax2), min(ax1, ax2)
             if minor / major < self.min_axis_ratio:
                 continue
@@ -117,23 +139,21 @@ class RedCircleDetector:
 
             # Edge error: normalised radius of each contour point in the ellipse's frame should be 1.
             # 70th percentile, so up to ~30% of the rim can be occluded without failing.
-            pts = c.reshape(-1, 2).astype(np.float32) - (cx, cy)
-            t = math.radians(angle)
-            u = pts[:, 0] * math.cos(t) + pts[:, 1] * math.sin(t)
-            v = -pts[:, 0] * math.sin(t) + pts[:, 1] * math.cos(t)
-            r = np.sqrt((u / (ax1 / 2)) ** 2 + (v / (ax2 / 2)) ** 2)
-            edge_err = float(np.percentile(np.abs(r - 1), 70))
+            edge_err = float(np.percentile(_ellipse_residual(pts_all, ell), 70))
 
             # Fill: red fraction inside the fitted ellipse, measured in a local ROI.
             x0, y0 = max(int(cx - major / 2) - 2, 0), max(int(cy - major / 2) - 2, 0)
             x1, y1 = min(int(cx + major / 2) + 3, w), min(int(cy + major / 2) + 3, h)
-            ell = np.zeros((y1 - y0, x1 - x0), np.uint8)
-            cv2.ellipse(ell, ((cx - x0, cy - y0), (ax1, ax2), angle), 255, -1)
-            inside = ell > 0
+            ell_mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            cv2.ellipse(ell_mask, ((cx - x0, cy - y0), (ax1, ax2), angle), 255, -1)
+            inside = ell_mask > 0
             fill = float((mask[y0:y1, x0:x1][inside] > 0).mean()) if inside.any() else 0.0
 
             shape_ok = edge_err <= self.max_edge_err and fill >= self.min_fill
-            if major >= self.confirm_px:
+            # Tier by the blob's full extent: the trimmed refit runs ~1 px small on tiny blobs, which
+            # would demote a just-big-enough target to a candidate.
+            _, _, bw, bh = cv2.boundingRect(c)
+            if max(bw, bh, major) >= self.confirm_px:
                 if not shape_ok:
                     continue  # big enough to judge, and it's not a filled circle
                 cls, score = CONFIRMED, fill * (1 - edge_err) * (minor / major) ** 0.25

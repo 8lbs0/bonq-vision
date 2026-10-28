@@ -174,9 +174,16 @@ def evaluate(detector, samples: list[Sample], rows: dict[str, list[int] | None])
             if sub:
                 label = f"{lo}-{hi if hi < 1e9 else 'inf'} px"
                 out["by_size"][label] = {k: score(samples, preds, v, sub) for k, v in rows.items()}
-        occ = [i for i, s in enumerate(samples) if s.meta.get("occluded")]
-        if occ:
-            out["occluded"] = {k: score(samples, preds, v, occ) for k, v in rows.items()}
+    # Every boolean meta flag (occluded, backlit, edge_on, ...) gets its own subset; "clean" = images
+    # with no flag set, plus the target-free images (so false positives still count there).
+    tags = sorted({k for s in samples for k, v in s.meta.items() if v is True and k not in ("negative", "hand_labelled")})
+    if tags:
+        out["by_tag"] = {}
+        for t in tags:
+            sub = [i for i, s in enumerate(samples) if s.meta.get(t) is True]
+            out["by_tag"][t] = {k: score(samples, preds, v, sub) for k, v in rows.items()}
+        clean = [i for i, s in enumerate(samples) if not any(s.meta.get(t) is True for t in tags)]
+        out["by_tag"]["clean (no tags)"] = {k: score(samples, preds, v, clean) for k, v in rows.items()}
     return out
 
 
@@ -219,10 +226,10 @@ def _f(x, pct=False):
 
 def report(res: dict) -> str:
     lines = [f"mean detector time {res['mean_ms_per_image']:.1f} ms/image", ""]
-    hdr = f"{'':36s} {'imgs':>5s} {'tgts':>5s} {'P':>6s} {'R':>6s} {'mAP50':>6s} {'mAP50-95':>8s} {'mIoU':>6s} {'FP/neg':>7s}"
+    hdr = f"{'':38s} {'imgs':>5s} {'tgts':>5s} {'P':>6s} {'R':>6s} {'mAP50':>6s} {'mAP50-95':>8s} {'mIoU':>6s} {'FP/neg':>7s}"
 
     def row(name, m):
-        return (f"{name:36s} {m['images']:5d} {m['targets']:5d} {_f(m['precision'], True):>6s} "
+        return (f"{name:38s} {m['images']:5d} {m['targets']:5d} {_f(m['precision'], True):>6s} "
                 f"{_f(m['recall'], True):>6s} {_f(m['mAP50']):>6s} {_f(m['mAP50_95']):>8s} "
                 f"{_f(m['mean_iou']):>6s} {_f(m['fp_per_neg_image']):>7s}")
 
@@ -234,8 +241,9 @@ def report(res: dict) -> str:
         for size, rows in res["by_size"].items():
             for k, m in rows.items():
                 lines.append(row(f"{size:>11s} {k}", m))
-    if "occluded" in res:
-        lines += ["", "partly occluded targets only", hdr]
-        for k, m in res["occluded"].items():
-            lines.append(row(k, m))
+    if "by_tag" in res:
+        lines += ["", "by condition tag", hdr]
+        for tag, rows in res["by_tag"].items():
+            for k, m in rows.items():
+                lines.append(row(f"{tag[:14]:>14s} {k}", m))
     return "\n".join(lines)
