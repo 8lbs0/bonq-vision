@@ -38,7 +38,7 @@ def _add_model_args(p: argparse.ArgumentParser, required: bool):
     p.add_argument("-m", "--model", required=required, help=".onnx file or *_ncnn_model directory")
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.45)
-    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--threads", type=int, default=3, help="3 leaves a core for capture + JPEG encode")
     p.add_argument("--classes", type=int, nargs="*", help="only keep these class ids")
 
 

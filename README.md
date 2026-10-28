@@ -94,7 +94,8 @@ Set up an SSH key (`ssh-keygen`, then append `~/.ssh/id_ed25519.pub` to the Pi's
 - Flight-controller UART is **`/dev/ttyAMA0`** (GPIO14 TX / GPIO15 RX, pins 8/10). On the Pi 5
   `/dev/serial0` points at the 3-pin debug header (`ttyAMA10`), not the GPIO pins.
 
-- Pi 5 CPU, 4 threads. NCNN is faster than ONNX Runtime here; `bench` both after any model change.
+- Pi 5 CPU. Detector defaults to 3 threads so capture and stream encoding keep a core. NCNN is ~2x
+  faster than ONNX Runtime here (yolo11n @640: 89 ms vs 173 ms); `bench` both after any model change.
 - Mission requirement from the trade study: process at 1280x720 for detection range. Default
   model input is 640, which shrinks a 720p frame 2x - for small targets at altitude, train and
   export at `--imgsz 960`/`1280` or tile the frame, and check fps with `bench`.
