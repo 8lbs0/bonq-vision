@@ -70,9 +70,15 @@ class PiCamera(Camera):
         from picamera2 import Picamera2  # imported lazily: only present on the Pi
 
         self.cam = Picamera2()
+        # Left to itself Picamera2 picks the sensor mode nearest the output size; on the IMX708 that
+        # is 1536x864, a centre crop (3072 of 4608 px wide) that narrows the Wide's 102 deg HFOV to
+        # ~79 deg and breaks --hfov range/bearing. Pin the smallest full-field mode that is big enough.
+        self.sensor_mode = self._full_fov_mode(width, height, fps)
         # Picamera2's "RGB888" is BGR byte order in memory, i.e. what OpenCV expects.
         cfg = self.cam.create_video_configuration(
             main={"size": (width, height), "format": "RGB888"},
+            sensor={"output_size": self.sensor_mode["size"], "bit_depth": self.sensor_mode["bit_depth"]}
+            if self.sensor_mode else {},
             controls={"FrameRate": fps},
             buffer_count=2,
         )
@@ -80,6 +86,18 @@ class PiCamera(Camera):
         self.cam.start()
         self.width, self.height = width, height
         self.fps = fps
+
+    def _full_fov_mode(self, width: int, height: int, fps: int) -> dict | None:
+        modes = self.cam.sensor_modes
+        if not modes:
+            return None
+        full_w = max(m["crop_limits"][2] for m in modes)
+        full = [m for m in modes if m["crop_limits"][2] >= full_w and m["size"][0] >= width
+                and m["size"][1] >= height]
+        if not full:
+            return None
+        fast = [m for m in full if m["fps"] >= fps] or full
+        return min(fast, key=lambda m: m["size"][0] * m["size"][1])
 
     def read(self):
         return self.cam.capture_array("main")
