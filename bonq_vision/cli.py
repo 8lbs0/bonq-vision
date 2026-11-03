@@ -34,6 +34,7 @@ def _add_camera_args(p: argparse.ArgumentParser):
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--rotate", type=int, choices=(0, 180), default=0, help="180 for a camera mounted upside down")
 
 
 def _add_model_args(p: argparse.ArgumentParser, required: bool):
@@ -62,6 +63,30 @@ def _stamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
+class _Publisher:
+    """One UDP JSON datagram per processed frame, detections or not (silence = vision down).
+    Format v1 is the contract with bonq-autonomy (bonq_autonomy/vision.py documents it)."""
+
+    def __init__(self, target: str, hfov: float | None):
+        import math
+        import socket
+
+        host, port = target.rsplit(":", 1)
+        self.addr = (host, int(port))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.tan_half = math.tan(math.radians(hfov) / 2) if hfov else None
+
+    def send(self, t_cap: float, seq: int, frame, dets, infer_ms: float):
+        h, w = frame.shape[:2]
+        msg = {"v": 1, "t_mono": round(t_cap, 4), "seq": seq, "w": w, "h": h,
+               "f_px": round((w / 2) / self.tan_half, 2) if self.tan_half else None,
+               "infer_ms": round(infer_ms, 1), "detections": [d.as_dict() for d in dets]}
+        try:
+            self.sock.sendto(json.dumps(msg).encode(), self.addr)
+        except OSError:
+            pass  # nobody listening yet is fine
+
+
 def cmd_probe(args):
     if not shutil.which("v4l2-ctl"):
         sys.exit("v4l2-ctl not found: sudo apt install v4l-utils")
@@ -81,7 +106,7 @@ def cmd_probe(args):
 
 
 def cmd_snap(args):
-    with open_camera(args.source, args.width, args.height, args.fps) as cam:
+    with open_camera(args.source, args.width, args.height, args.fps, args.rotate) as cam:
         frame = None
         for _ in range(args.warmup + 1):  # first frames are often dark while auto-exposure settles
             frame = cam.read()
@@ -95,7 +120,7 @@ def cmd_snap(args):
 def cmd_capture(args):
     out = Path(args.output) / _stamp()
     out.mkdir(parents=True, exist_ok=True)
-    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps))
+    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps, args.rotate))
     n, seq = 0, 0
     try:
         while args.count == 0 or n < args.count:
@@ -112,7 +137,7 @@ def cmd_capture(args):
 
 
 def cmd_record(args):
-    cam = open_camera(args.source, args.width, args.height, args.fps)
+    cam = open_camera(args.source, args.width, args.height, args.fps, args.rotate)
     out = args.output or f"rec_{_stamp()}.mp4"
     fps = getattr(cam, "fps", 0) or args.fps
     writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (cam.width, cam.height))
@@ -138,7 +163,7 @@ def cmd_run(args):
     from .stream import FrameHub, serve
 
     det = _detector(args) if args.model else None
-    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps))
+    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps, args.rotate))
     hub = None
     if not args.no_stream:
         hub = FrameHub(quality=args.jpeg_quality)
@@ -146,6 +171,9 @@ def cmd_run(args):
         print(f"streaming on http://{_hostname()}.local:{args.port}/")
     log = open(args.log, "a") if args.log else None
     writer = None
+    pub = _Publisher(args.publish, args.hfov) if args.publish else None
+    if pub:
+        print(f"publishing detections to udp://{args.publish}")
 
     stop = False
 
@@ -165,7 +193,7 @@ def cmd_run(args):
     seq, n, t0, loop_fps = 0, 0, time.monotonic(), 0.0
     while not stop:
         try:
-            seq, frame = reader.get(seq)
+            seq, frame, t_cap = reader.get_stamped(seq)
         except TimeoutError:
             print("camera stalled", file=sys.stderr)
             continue
@@ -175,6 +203,8 @@ def cmd_run(args):
             cv2.imwrite(str(save_dir / f"{_stamp()}_{seq:06d}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             next_save, n_saved = now + args.save_every, n_saved + 1
         dets = det(frame) if det else []
+        if pub:
+            pub.send(t_cap, seq, frame, dets, det.last_ms if det else 0.0)
         n += 1
         now = time.monotonic()
         if now - t0 >= 1.0:
@@ -216,7 +246,7 @@ def cmd_bench(args):
     if args.source == "random":
         frames = [np.random.randint(0, 255, (args.height, args.width, 3), np.uint8)]
     else:
-        with open_camera(args.source, args.width, args.height, args.fps) as cam:
+        with open_camera(args.source, args.width, args.height, args.fps, args.rotate) as cam:
             frames = [cam.read() for _ in range(5)]
             frames = [f for f in frames if f is not None]
     for _ in range(args.warmup):
@@ -304,6 +334,8 @@ def main(argv=None):
     p.add_argument("--show-mask", action="store_true", help="overlay the red-circle colour mask in the stream")
     p.add_argument("--save-raw", help="while running, save raw (un-annotated) frames here, e.g. for labelling")
     p.add_argument("--save-every", type=float, default=0.5, help="seconds between --save-raw frames")
+    p.add_argument("--publish", metavar="HOST:PORT",
+                   help="send each frame's detections as UDP JSON (bonq-autonomy listens on 127.0.0.1:14600)")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("bench", help="measure inference speed")

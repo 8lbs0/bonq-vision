@@ -150,15 +150,36 @@ class FileCamera(Camera):
             self.cap.release()
 
 
-def open_camera(source: str = "0", width: int = 1280, height: int = 720, fps: int = 30) -> Camera:
+class RotatedCamera(Camera):
+    """Turns every frame 180 degrees, for a camera mounted upside down. Done before detection, so
+    boxes and bearings come out in the aircraft's frame (image top = towards the nose)."""
+
+    def __init__(self, camera: Camera):
+        self.camera = camera
+        self.width, self.height = camera.width, camera.height
+        self.fps = getattr(camera, "fps", 0)
+
+    def read(self):
+        frame = self.camera.read()
+        return None if frame is None else cv2.rotate(frame, cv2.ROTATE_180)
+
+    def close(self):
+        self.camera.close()
+
+
+def open_camera(source: str = "0", width: int = 1280, height: int = 720, fps: int = 30, rotate: int = 0) -> Camera:
     s = str(source)
     if s.lower() in ("csi", "picam", "picamera"):
-        return PiCamera(width, height, fps)
-    if s.isdigit():
-        return V4L2Camera(int(s), width, height, fps)
-    if s.startswith("/dev/video"):
-        return V4L2Camera(s, width, height, fps)
-    return FileCamera(s)
+        cam = PiCamera(width, height, fps)
+    elif s.isdigit():
+        cam = V4L2Camera(int(s), width, height, fps)
+    elif s.startswith("/dev/video"):
+        cam = V4L2Camera(s, width, height, fps)
+    else:
+        cam = FileCamera(s)
+    if rotate not in (0, 180):
+        raise ValueError("rotate must be 0 or 180")
+    return RotatedCamera(cam) if rotate == 180 else cam
 
 
 class LatestFrame:
@@ -168,6 +189,7 @@ class LatestFrame:
         self.camera = camera
         self._frame = None
         self._seq = 0
+        self._t = 0.0
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self.capture_fps = 0.0
@@ -181,8 +203,9 @@ class LatestFrame:
             if frame is None:
                 time.sleep(0.01)
                 continue
+            t = time.monotonic()
             with self._cond:
-                self._frame = frame
+                self._frame, self._t = frame, t
                 self._seq += 1
                 self._cond.notify_all()
             n += 1
@@ -192,10 +215,15 @@ class LatestFrame:
 
     def get(self, after_seq: int = 0, timeout: float = 5.0) -> tuple[int, np.ndarray]:
         """Block until a frame newer than `after_seq` exists, then return (seq, frame)."""
+        seq, frame, _ = self.get_stamped(after_seq, timeout)
+        return seq, frame
+
+    def get_stamped(self, after_seq: int = 0, timeout: float = 5.0) -> tuple[int, np.ndarray, float]:
+        """Like get(), plus the time.monotonic() at which the frame arrived from the camera."""
         with self._cond:
             if not self._cond.wait_for(lambda: self._seq > after_seq, timeout):
                 raise TimeoutError("camera produced no frames")
-            return self._seq, self._frame
+            return self._seq, self._frame, self._t
 
     def close(self):
         self._stop.set()
