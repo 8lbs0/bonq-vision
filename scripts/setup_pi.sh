@@ -3,6 +3,7 @@
 #   cd ~/bonq-vision && ./scripts/setup_pi.sh
 # Installs system packages, enables UART/I2C for the flight controller and rangefinder,
 # builds the Python venv and installs the bonq-vision CLI + systemd unit (not enabled).
+# Re-run it after changing systemd/bonq-vision.service: the installed unit is a rendered copy.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,10 +34,11 @@ if [ ! -d "$VENV" ]; then
     python3 -m venv --system-site-packages "$VENV"
 fi
 "$VENV/bin/pip" install -q --upgrade pip
-"$VENV/bin/pip" install -q -e "$REPO[mavlink,dev]"
+"$VENV/bin/pip" install -q -e "$REPO[dev]"
 # NCNN is the fastest CPU backend on the Pi; its wheel is optional, ONNX Runtime is the fallback.
 "$VENV/bin/pip" install -q ncnn || echo "!! ncnn wheel unavailable, using ONNX Runtime only"
 sudo ln -sf "$VENV/bin/bonq-vision" /usr/local/bin/bonq-vision
+mkdir -p "$REPO/data"   # detection logs / recordings (not in git)
 
 echo "== systemd unit (installed, not enabled)"
 sed "s#@REPO@#$REPO#g; s#@USER@#$USER#g" "$REPO/systemd/bonq-vision.service" \

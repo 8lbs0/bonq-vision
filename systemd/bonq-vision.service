@@ -1,4 +1,5 @@
-# Live detection + browser stream at boot. Edit ExecStart for model/camera, then:
+# Live detection + browser stream at boot. Edit ExecStart here (then re-run scripts/setup_pi.sh:
+# /etc/systemd/system/bonq-vision.service is a rendered copy that `git pull` does not update), then:
 #   sudo systemctl enable --now bonq-vision     journalctl -u bonq-vision -f
 [Unit]
 Description=BONQ vision (camera + detector + MJPEG stream)
@@ -8,10 +9,13 @@ Wants=network-online.target
 [Service]
 User=@USER@
 WorkingDirectory=@REPO@
-# Mission target (red circle), Camera Module 3 Wide. For the USB webcam: --source 0 and drop --hfov.
-# --publish feeds detections to bonq-autonomy (UDP 14600); add --rotate 180 if the camera is mounted upside down.
-ExecStart=@REPO@/.venv/bin/bonq-vision run --source csi --hfov 102 --model red --show-mask --publish 127.0.0.1:14600 --log @REPO@/data/detections.jsonl
-Restart=on-failure
+# Mission target (red circle), Camera Module 3 Wide, lens locked at infinity for flight.
+# --publish feeds detections to bonq-autonomy (UDP 14600) and needs --hfov. For a USB webcam: --source 0
+# and --hfov <that camera's measured HFOV>. Add --rotate 180 if the camera is mounted upside down.
+ExecStartPre=/bin/mkdir -p @REPO@/data
+ExecStart=@REPO@/.venv/bin/bonq-vision run --source csi --hfov 102 --focus inf --model red --show-mask --publish 127.0.0.1:14600 --log @REPO@/data/detections.jsonl
+# A dead camera makes `run` exit after --stall-exit seconds; come back and open it again.
+Restart=always
 RestartSec=3
 
 [Install]
