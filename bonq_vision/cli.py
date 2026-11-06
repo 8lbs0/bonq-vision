@@ -35,6 +35,15 @@ def _add_camera_args(p: argparse.ArgumentParser):
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--rotate", type=int, choices=(0, 180), default=0, help="180 for a camera mounted upside down")
+    p.add_argument("--focus", choices=("auto", "inf"), default="auto",
+                   help="CSI camera: 'inf' locks the lens at infinity (flight); default autofocus")
+    p.add_argument("--exposure", choices=("normal", "short"), default="normal",
+                   help="CSI camera: 'short' prefers short shutter times (less motion blur in flight)")
+
+
+def _open(args):
+    return open_camera(args.source, args.width, args.height, args.fps, args.rotate,
+                       focus=getattr(args, "focus", "auto"), exposure=getattr(args, "exposure", "normal"))
 
 
 def _add_model_args(p: argparse.ArgumentParser, required: bool):
@@ -76,11 +85,28 @@ class _Publisher:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.tan_half = math.tan(math.radians(hfov) / 2) if hfov else None
 
+    @staticmethod
+    def _locate(d: dict, w: int, h: int, f_px: float) -> dict:
+        """Bearing (and apparent size) from the box, for detectors that don't add their own (YOLO):
+        bonq-autonomy can only place detections that carry bearing_deg."""
+        import math
+
+        x1, y1, x2, y2 = d["box"]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        d.setdefault("bearing_deg", [round(math.degrees(math.atan((cx - w / 2) / f_px)), 2),
+                                     round(math.degrees(math.atan((cy - h / 2) / f_px)), 2)])
+        d.setdefault("diameter_px", round(max(x2 - x1, y2 - y1), 1))
+        return d
+
     def send(self, t_cap: float, seq: int, frame, dets, infer_ms: float):
         h, w = frame.shape[:2]
+        f_px = (w / 2) / self.tan_half if self.tan_half else None
+        dets = [d.as_dict() for d in dets]
+        if f_px:
+            dets = [self._locate(d, w, h, f_px) for d in dets]
         msg = {"v": 1, "t_mono": round(t_cap, 4), "seq": seq, "w": w, "h": h,
-               "f_px": round((w / 2) / self.tan_half, 2) if self.tan_half else None,
-               "infer_ms": round(infer_ms, 1), "detections": [d.as_dict() for d in dets]}
+               "f_px": round(f_px, 2) if f_px else None,
+               "infer_ms": round(infer_ms, 1), "detections": dets}
         try:
             self.sock.sendto(json.dumps(msg).encode(), self.addr)
         except OSError:
@@ -105,27 +131,35 @@ def cmd_probe(args):
         print("== CSI cameras\n" + (out.stdout or out.stderr).strip())
 
 
+def _imwrite(path, img, params=()) -> None:
+    if not cv2.imwrite(str(path), img, list(params)):
+        sys.exit(f"could not write {path} (does its directory exist?)")
+
+
 def cmd_snap(args):
-    with open_camera(args.source, args.width, args.height, args.fps, args.rotate) as cam:
+    with _open(args) as cam:
         frame = None
         for _ in range(args.warmup + 1):  # first frames are often dark while auto-exposure settles
             frame = cam.read()
         if frame is None:
             sys.exit("camera returned no frame")
     out = args.output or f"snap_{_stamp()}.jpg"
-    cv2.imwrite(out, frame)
+    _imwrite(out, frame)
     print(f"{out}  {frame.shape[1]}x{frame.shape[0]}")
 
 
 def cmd_capture(args):
     out = Path(args.output) / _stamp()
     out.mkdir(parents=True, exist_ok=True)
-    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps, args.rotate))
+    reader = LatestFrame(_open(args))
     n, seq = 0, 0
     try:
         while args.count == 0 or n < args.count:
-            seq, frame = reader.get(seq)
-            cv2.imwrite(str(out / f"{_stamp()}_{n:05d}.jpg"), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            try:
+                seq, frame = reader.get(seq)
+            except TimeoutError as e:
+                sys.exit(f"\n{e}")
+            _imwrite(out / f"{_stamp()}_{n:05d}.jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             n += 1
             print(f"\r{n} frames -> {out}", end="", flush=True)
             time.sleep(args.every)
@@ -137,7 +171,7 @@ def cmd_capture(args):
 
 
 def cmd_record(args):
-    cam = open_camera(args.source, args.width, args.height, args.fps, args.rotate)
+    cam = _open(args)
     out = args.output or f"rec_{_stamp()}.mp4"
     fps = getattr(cam, "fps", 0) or args.fps
     writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (cam.width, cam.height))
@@ -163,13 +197,16 @@ def cmd_run(args):
     from .stream import FrameHub, serve
 
     det = _detector(args) if args.model else None
-    reader = LatestFrame(open_camera(args.source, args.width, args.height, args.fps, args.rotate))
+    reader = LatestFrame(_open(args))
     hub = None
     if not args.no_stream:
         hub = FrameHub(quality=args.jpeg_quality)
         serve(hub, port=args.port)
         print(f"streaming on http://{_hostname()}.local:{args.port}/")
-    log = open(args.log, "a") if args.log else None
+    log = None
+    if args.log:
+        Path(args.log).parent.mkdir(parents=True, exist_ok=True)   # data/ is not in git
+        log = open(args.log, "a")
     writer = None
     pub = _Publisher(args.publish, args.hfov) if args.publish else None
     if pub:
@@ -191,12 +228,20 @@ def cmd_run(args):
     next_save, n_saved = 0.0, 0
 
     seq, n, t0, loop_fps = 0, 0, time.monotonic(), 0.0
+    t_frame = time.monotonic()
     while not stop:
         try:
             seq, frame, t_cap = reader.get_stamped(seq)
-        except TimeoutError:
-            print("camera stalled", file=sys.stderr)
+        except TimeoutError as e:
+            stalled = time.monotonic() - t_frame
+            print(f"camera stalled for {stalled:.0f} s: {e}", file=sys.stderr, flush=True)
+            if args.stall_exit and stalled >= args.stall_exit:
+                # Exit non-zero so systemd restarts us and the camera is opened afresh; looping here
+                # forever would leave vision dead for the rest of the flight.
+                reader.close()
+                sys.exit(f"camera dead for {stalled:.0f} s: exiting so the service restarts it")
             continue
+        t_frame = time.monotonic()
         frame = frame.copy()
         now = time.monotonic()
         if save_dir and now >= next_save:  # raw frame, before any overlay: usable as labelling data
@@ -226,10 +271,11 @@ def cmd_run(args):
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
         if hub:
             hub.publish(frame, stats)
-        if args.record:
+        if args.record and loop_fps > 0:  # after the first second: record at the rate frames really come
             if writer is None:
                 h, w = frame.shape[:2]
-                writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (w, h))
+                Path(args.record).parent.mkdir(parents=True, exist_ok=True)
+                writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), round(loop_fps, 1), (w, h))
             writer.write(frame)
         if args.print:
             print(json.dumps(stats), flush=True)
@@ -246,7 +292,7 @@ def cmd_bench(args):
     if args.source == "random":
         frames = [np.random.randint(0, 255, (args.height, args.width, 3), np.uint8)]
     else:
-        with open_camera(args.source, args.width, args.height, args.fps, args.rotate) as cam:
+        with _open(args) as cam:
             frames = [cam.read() for _ in range(5)]
             frames = [f for f in frames if f is not None]
     for _ in range(args.warmup):
@@ -335,7 +381,10 @@ def main(argv=None):
     p.add_argument("--save-raw", help="while running, save raw (un-annotated) frames here, e.g. for labelling")
     p.add_argument("--save-every", type=float, default=0.5, help="seconds between --save-raw frames")
     p.add_argument("--publish", metavar="HOST:PORT",
-                   help="send each frame's detections as UDP JSON (bonq-autonomy listens on 127.0.0.1:14600)")
+                   help="send each frame's detections as UDP JSON (bonq-autonomy listens on 127.0.0.1:14600); "
+                        "needs --hfov")
+    p.add_argument("--stall-exit", type=float, default=15.0,
+                   help="exit (non-zero) after this many seconds without a camera frame, so systemd restarts it (0 = never)")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("bench", help="measure inference speed")
@@ -355,6 +404,10 @@ def main(argv=None):
     p.set_defaults(fn=cmd_eval)
 
     args = ap.parse_args(argv)
+    if getattr(args, "publish", None) and not args.hfov:
+        # Without the field of view there are no bearings, and bonq-autonomy drops every detection.
+        ap.error("--publish needs --hfov (the camera's horizontal field of view, measured for the "
+                 "capture mode in use: 102 for the Camera Module 3 Wide at 16:9)")
     args.fn(args)
 
 

@@ -152,5 +152,6 @@ if __name__ == "__main__":
     else:
         px = target_px_at(a.altitude, a.hfov, a.width, a.diameter)
         img, c = scene(a.width, a.height, px, a.tilt, a.seed)
-        cv2.imwrite(a.output, img)
+        if not cv2.imwrite(a.output, img):
+            raise SystemExit(f"could not write {a.output} (does its directory exist?)")
         print(f"{a.output}: target {px:.1f} px at {a.altitude} m, centre ({c[0]:.0f}, {c[1]:.0f})")

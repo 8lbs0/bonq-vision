@@ -46,8 +46,7 @@ def load_yolo(root: str | Path, class_id: int = 0) -> list[Sample]:
     for img in sorted((root / "images").glob("*")):
         if img.suffix.lower() not in {".jpg", ".jpeg", ".png", ".bmp"}:
             continue
-        h, w = cv2.imread(str(img), cv2.IMREAD_REDUCED_GRAYSCALE_2).shape[:2]
-        h, w = h * 2, w * 2
+        h, w = cv2.imread(str(img), cv2.IMREAD_UNCHANGED).shape[:2]   # exact, also for odd sizes
         lab = root / "labels" / f"{img.stem}.txt"
         boxes = []
         if lab.exists():

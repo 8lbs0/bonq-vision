@@ -30,8 +30,9 @@ classical colour + shape detector (`bonq_vision/redcircle.py`); no training need
   dropped (red square, ring, vehicle...).
 - With `--hfov` (and `--target-diameter`, default 1 m) each detection carries `range_m` and
   `bearing_deg` [x, y] off the optical axis, for steering.
-- Optional altitude gate (`RedCircleDetector(altitude_m=...)`, fed from rangefinder/FC later):
-  drops red things the wrong size for a 1 m circle at that height.
+- Optional altitude gate (`RedCircleDetector(altitude_m=...)`): drops red things the wrong size
+  for a 1 m circle at that height. Not wired into `run` (nothing feeds it an altitude); in flight,
+  bonq-autonomy does the equivalent size check on every sighting.
 
 Target size with the Camera Module 3 Wide (102 deg HFOV) at 1280 px wide:
 
@@ -50,8 +51,9 @@ python -m bonq_vision.synth --dataset data/synth_eval --n 600 --seed 1
 bonq-vision eval -m red --hfov 102 --data data/synth_eval --plots data/eval
 ```
 
-Synthetic results: precision 99.5%, mAP50 0.800, mAP50-95 0.749, mean IoU 0.95, zero false
-detections on target-free images.
+Synthetic results (600 images, seed 1; `C:\BONQ\docs\vision\EVALUATION.md` has these and the real
+sets): confirmed circles precision 98.5%, recall 87.3%, mAP50 0.865, mAP50-95 0.816, mean IoU 0.958;
+2 confirmed false detections on 89 target-free images (0.022 per image).
 
 Colour limits (`hue_range`, `s_min`, `v_min`) are set for a saturated red tarp; check the mask
 outdoors in sun and shade with the real target before trusting them.
@@ -81,11 +83,17 @@ bonq-vision record --seconds 30 -o data/clip.mp4
 bonq-vision run -s data/clip.mp4 -m ...            # replay a recording through the detector
 ```
 
-`--source` takes `0` / `/dev/video0` (USB), `csi` (Camera Module 3 once the 22-to-15 pin cable
-arrives), or a video/image path. Default capture is 1280x720 @ 30 MJPG.
+`--source` takes `0` / `/dev/video0` (USB), `csi` (Camera Module 3 Wide), or a video/image path.
+Default capture is 1280x720 @ 30. CSI flight options: `--focus inf` (lens locked at infinity),
+`--exposure short` (less motion blur), `--rotate 180` (camera upside down).
 
-Run it at boot: edit `ExecStart` in `/etc/systemd/system/bonq-vision.service`, then
-`sudo systemctl enable --now bonq-vision` and `journalctl -u bonq-vision -f`.
+Feeding bonq-autonomy: `run ... --hfov 102 --publish 127.0.0.1:14600` (`--publish` refuses to start
+without `--hfov`: autonomy can only use detections that carry a bearing). `run` exits after
+`--stall-exit` seconds (default 15) without a camera frame, so the service restarts the camera.
+
+Run it at boot: edit `ExecStart` in `systemd/bonq-vision.service`, re-run `./scripts/setup_pi.sh`
+(it renders the unit into `/etc/systemd/system/`), then `sudo systemctl enable --now bonq-vision`
+and `journalctl -u bonq-vision -f`.
 
 ### Fresh Pi
 
@@ -97,7 +105,7 @@ cd ~/bonq-vision && ./scripts/setup_pi.sh && sudo reboot
 ```
 
 The script installs OpenCV/NumPy/Picamera2 from apt, a venv (`.venv`, with system site packages)
-holding ONNX Runtime, NCNN and pymavlink, links `bonq-vision` into `/usr/local/bin`, enables
+holding ONNX Runtime and NCNN, links `bonq-vision` into `/usr/local/bin`, enables
 UART0 (GPIO14/15, for MAVLink to the flight controller) and I2C, and installs the systemd unit.
 
 ## Laptop: train and deploy
@@ -141,3 +149,14 @@ Set up an SSH key (`ssh-keygen`, then append `~/.ssh/id_ed25519.pub` to the Pi's
   export at `--imgsz 960`/`1280` or tile the frame, and check fps with `bench`.
 - The Pi 5 needs the Active Cooler under sustained inference; watch `vcgencmd measure_temp`
   and `vcgencmd get_throttled`.
+
+## Work in progress (as of 2026-11-06)
+
+- **CSI camera changes are untested on the Pi:** the sensor timestamp (`SensorTimestamp`, falls
+  back to arrival time if implausible), `--focus inf` and `--exposure short`. Run
+  `python -m pytest` on the Pi (one test is Linux-only) and watch the stream once with each flag.
+- **HFOV for anything but the Wide at 16:9 is unmeasured:** a USB webcam needs its own `--hfov`.
+- **Lens distortion is not corrected:** bearings use a pinhole model; calibrate the Camera Module 3
+  Wide (`cv2.calibrateCamera`) if target fixes spread near the image edges.
+- **Real-field data:** the evaluation sets are indoor (lid / TV); an outdoor set of the real 1 m
+  target from altitude is still needed.

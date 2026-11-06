@@ -20,8 +20,10 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>BONQ vision</t
 <style>body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif}
 img{display:block;max-width:100%;margin:0 auto}#s{padding:8px 16px;font-family:monospace}</style></head>
 <body><img src="/stream.mjpg"><div id="s"></div>
-<script>setInterval(async()=>{try{const r=await fetch('/stats');const j=await r.json();
-document.getElementById('s').textContent=JSON.stringify(j)}catch(e){}},1000)</script></body></html>"""
+<script>setInterval(async()=>{const s=document.getElementById('s');try{const r=await fetch('/stats');const j=await r.json();
+const age=j.t?Date.now()/1000-j.t:null;s.style.color=age!=null&&age>3?'#ff5d5d':'';
+s.textContent=(age!=null&&age>3?'STALE: no new frame for '+age.toFixed(0)+' s  ':'')+JSON.stringify(j)}
+catch(e){s.style.color='#ff5d5d';s.textContent='no connection to the Pi'}},1000)</script></body></html>"""
 
 
 class FrameHub:

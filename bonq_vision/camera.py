@@ -8,7 +8,8 @@ Every source returns BGR uint8 frames so the rest of the pipeline is OpenCV-nati
 
 USB webcams queue several frames internally, so a slow detector ends up working on
 stale images. LatestFrame runs the capture in a thread and only ever hands out the
-newest frame.
+newest frame, stamped with the time it was captured: for the CSI camera the sensor's own
+timestamp (mid-exposure), otherwise the moment it reached Python.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import numpy as np
 class Camera:
     width: int
     height: int
-
+    last_t: float | None = None   # time.monotonic() at which the last frame was exposed, if the source knows
     def read(self) -> np.ndarray | None:
         raise NotImplementedError
 
@@ -64,9 +65,14 @@ class V4L2Camera(Camera):
 
 
 class PiCamera(Camera):
-    """CSI camera (Camera Module 3 Wide). Needs python3-picamera2 from apt."""
+    """CSI camera (Camera Module 3 Wide). Needs python3-picamera2 from apt.
 
-    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30):
+    focus "inf": autofocus off, lens at infinity - for flight (10-80 m), where hunting autofocus
+    would blur frames; the Wide's hyperfocal distance is short, so a target at 2 m is still sharp.
+    exposure "short": the auto-exposure mode that prefers short shutter times (less motion blur)."""
+
+    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30, focus: str = "auto",
+                 exposure: str = "normal"):
         from picamera2 import Picamera2  # imported lazily: only present on the Pi
 
         self.cam = Picamera2()
@@ -86,6 +92,23 @@ class PiCamera(Camera):
         self.cam.start()
         self.width, self.height = width, height
         self.fps = fps
+        self._set_controls(focus, exposure)
+
+    def _set_controls(self, focus: str, exposure: str):
+        try:
+            from libcamera import controls
+        except ImportError:
+            return
+        ctl = {}
+        if focus == "inf":
+            ctl |= {"AfMode": controls.AfModeEnum.Manual, "LensPosition": 0.0}
+        if exposure == "short":
+            ctl["AeExposureMode"] = controls.AeExposureModeEnum.Short
+        if ctl:
+            try:
+                self.cam.set_controls(ctl)
+            except Exception as e:  # noqa: BLE001 - e.g. a fixed-focus module has no AfMode
+                print(f"camera controls {sorted(ctl)} not applied: {e}", flush=True)
 
     def _full_fov_mode(self, width: int, height: int, fps: int) -> dict | None:
         modes = self.cam.sensor_modes
@@ -100,7 +123,26 @@ class PiCamera(Camera):
         return min(fast, key=lambda m: m["size"][0] * m["size"][1])
 
     def read(self):
-        return self.cam.capture_array("main")
+        req = self.cam.capture_request()
+        try:
+            frame = req.make_array("main")   # a copy: safe after the request is released
+            md = req.get_metadata()
+        finally:
+            req.release()
+        self.last_t = self._exposure_time(md)
+        return frame
+
+    @staticmethod
+    def _exposure_time(md: dict) -> float | None:
+        """SensorTimestamp (start of exposure, CLOCK_BOOTTIME ns) + half the exposure, on the
+        time.monotonic() clock that bonq-autonomy matches poses against. None if implausible."""
+        ts = md.get("SensorTimestamp")
+        if not ts:
+            return None
+        now = time.monotonic()
+        boot_minus_mono = time.clock_gettime(time.CLOCK_BOOTTIME) - now
+        t = ts / 1e9 - boot_minus_mono + md.get("ExposureTime", 0) / 2e6
+        return t if now - 1.0 < t <= now + 0.005 else None
 
     def close(self):
         self.cam.stop()
@@ -133,6 +175,7 @@ class FileCamera(Camera):
 
     def read(self):
         if self.still is not None:
+            time.sleep(1 / 30)  # a still has no frame rate of its own: don't spin a core copying it
             return self.still.copy()
         if self.realtime:
             delay = self._next - time.monotonic()
@@ -163,14 +206,19 @@ class RotatedCamera(Camera):
         frame = self.camera.read()
         return None if frame is None else cv2.rotate(frame, cv2.ROTATE_180)
 
+    @property
+    def last_t(self):
+        return self.camera.last_t
+
     def close(self):
         self.camera.close()
 
 
-def open_camera(source: str = "0", width: int = 1280, height: int = 720, fps: int = 30, rotate: int = 0) -> Camera:
+def open_camera(source: str = "0", width: int = 1280, height: int = 720, fps: int = 30, rotate: int = 0,
+                focus: str = "auto", exposure: str = "normal") -> Camera:
     s = str(source)
     if s.lower() in ("csi", "picam", "picamera"):
-        cam = PiCamera(width, height, fps)
+        cam = PiCamera(width, height, fps, focus=focus, exposure=exposure)
     elif s.isdigit():
         cam = V4L2Camera(int(s), width, height, fps)
     elif s.startswith("/dev/video"):
@@ -183,10 +231,13 @@ def open_camera(source: str = "0", width: int = 1280, height: int = 720, fps: in
 
 
 class LatestFrame:
-    """Background reader that keeps only the newest frame from a camera."""
+    """Background reader that keeps only the newest frame from a camera. A camera that raises (a
+    libcamera error, a USB camera unplugged) doesn't kill the thread: the error is kept in
+    `self.error` and reading is retried; callers decide when a stall is fatal."""
 
     def __init__(self, camera: Camera):
         self.camera = camera
+        self.error: str | None = None
         self._frame = None
         self._seq = 0
         self._t = 0.0
@@ -199,11 +250,17 @@ class LatestFrame:
     def _run(self):
         t0, n = time.monotonic(), 0
         while not self._stop.is_set():
-            frame = self.camera.read()
+            try:
+                frame = self.camera.read()
+            except Exception as e:  # noqa: BLE001
+                self.error = repr(e)
+                time.sleep(0.2)
+                continue
             if frame is None:
                 time.sleep(0.01)
                 continue
-            t = time.monotonic()
+            self.error = None
+            t = getattr(self.camera, "last_t", None) or time.monotonic()
             with self._cond:
                 self._frame, self._t = frame, t
                 self._seq += 1
@@ -222,7 +279,7 @@ class LatestFrame:
         """Like get(), plus the time.monotonic() at which the frame arrived from the camera."""
         with self._cond:
             if not self._cond.wait_for(lambda: self._seq > after_seq, timeout):
-                raise TimeoutError("camera produced no frames")
+                raise TimeoutError("camera produced no frames" + (f" ({self.error})" if self.error else ""))
             return self._seq, self._frame, self._t
 
     def close(self):

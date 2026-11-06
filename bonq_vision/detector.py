@@ -146,6 +146,11 @@ class YoloDetector:
         img, ratio, pad = letterbox(frame, self.imgsz)
         blob = np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
         raw = self.backend(blob)
+        if self.names and raw.shape[-2] != 4 + len(self.names):
+            # e.g. an end-to-end (NMS-free) export is (1, max_det, 6): decoding it as (4 + nc, anchors)
+            # would produce garbage boxes without an error.
+            raise RuntimeError(f"model output {raw.shape} is not (1, 4 + {len(self.names)} classes, anchors): "
+                               "export a standard YOLOv8/YOLO11 head (see training/export.py)")
         dets = [
             Detection(*d[:5], d[5], self.names.get(d[5], str(d[5])))
             for d in decode(raw, self.conf, self.iou, ratio, pad, frame.shape[:2])
