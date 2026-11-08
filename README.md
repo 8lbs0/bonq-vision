@@ -120,6 +120,10 @@ python -m venv $HOME\venvs\bonq-train
 scp -r training\runs\<name>\export\* lb@bonq.local:~/bonq-vision/models/
 ```
 
+`train.py` trains on GPU 0 when CUDA is available, otherwise on the CPU (`--device` to choose).
+`ultralytics` is pinned in `training/requirements.txt` to the version the Pi-side decoder was
+checked against; change it only together with a re-export and `bonq-vision bench`.
+
 For our own target: collect frames with `bonq-vision capture`, label them (Roboflow, CVAT or
 Label Studio, YOLO format), write a dataset yaml (`path`, `train`, `val`, `names`) and pass it as
 `--data`.
