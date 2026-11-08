@@ -1,6 +1,8 @@
 # Laptop (Windows/Linux + NVIDIA GPU). Install torch from the CUDA index first:
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-ultralytics
+# Pinned: bonq_vision/detector.py decodes the raw (1, 4 + nc, anchors) head this version exports
+# (models/yolo11n was exported with 8.4.191). Change it only together with a re-export + bench.
+ultralytics==8.4.191
 onnx
 onnxslim
 onnxruntime
